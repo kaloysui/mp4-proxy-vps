@@ -155,28 +155,13 @@ function stripPort(host) {
   return first.replace(/:\d+$/, '');
 }
 
-function isAllowedHost(hostname, env) {
+function isAllowedHost(hostname) {
   const clean = stripPort(hostname);
   if (!clean) return false;
-  if (clean === '1embed.lol' || clean === 'www.1embed.lol' || clean.endsWith('.1embed.lol')) return true;
-  if (
-    clean === 'localhost' ||
-    clean === '127.0.0.1' ||
-    clean === '0.0.0.0' ||
-    clean.endsWith('.run.app') ||
-    clean.endsWith('.googleusercontent.com') ||
-    clean.endsWith('.aistudio.google.com')
-  ) {
-    return true;
-  }
-  const extra = `${env.ALLOWED_HOSTS || ''},${env.ALLOWED_PROXY_HOSTS || ''}`
-    .split(',')
-    .map((h) => stripPort(h))
-    .filter(Boolean);
-  return extra.some((h) => clean === h || clean.endsWith(`.${h}`));
+  return clean === '1embed.lol' || clean === 'www.1embed.lol' || clean.endsWith('.1embed.lol');
 }
 
-function verifyOriginLock(request, env) {
+function verifyOriginLock(request) {
   const h = request.headers;
   const secMode = (h.get('sec-fetch-mode') || '').toLowerCase();
   const secDest = (h.get('sec-fetch-dest') || '').toLowerCase();
@@ -207,7 +192,7 @@ function verifyOriginLock(request, env) {
     return { ok: false, allowedOrigin: null };
   }
   const candidate = originHost || refererHost;
-  if (!candidate || !isAllowedHost(candidate, env)) {
+  if (!candidate || !isAllowedHost(candidate)) {
     return { ok: false, allowedOrigin: null };
   }
   try {
@@ -586,7 +571,7 @@ export default {
       return new Response('Not Found', { status: 404 });
     }
 
-    const lock = verifyOriginLock(request, env);
+    const lock = verifyOriginLock(request);
     if (request.method === 'OPTIONS') {
       if (!lock.ok) return new Response(null, { status: 403 });
       return new Response(null, { status: 204, headers: corsHeaders(lock.allowedOrigin, true) });
