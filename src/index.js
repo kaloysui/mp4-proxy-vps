@@ -229,7 +229,7 @@ function corsHeaders(allowedOrigin, includeMethods = false, extra = {}) {
     out['Access-Control-Allow-Credentials'] = 'true';
   }
   if (includeMethods) {
-    out['Access-Control-Allow-Methods'] = 'GET, HEAD, OPTIONS';
+    out['Access-Control-Allow-Methods'] = 'GET, HEAD, POST, OPTIONS';
     out['Access-Control-Max-Age'] = '86400';
   }
   return out;
@@ -364,16 +364,6 @@ function findPngEndOffset(buf) {
 function xorInPlace(chunk) {
   for (let i = 0; i < chunk.byteLength; i++) chunk[i] ^= 0xa5;
   return chunk;
-}
-
-function createXorStream(body) {
-  return body.pipeThrough(
-    new TransformStream({
-      transform(chunk, controller) {
-        controller.enqueue(xorInPlace(new Uint8Array(chunk)));
-      },
-    })
-  );
 }
 
 async function decodeXorA5Stream(body) {
@@ -577,7 +567,7 @@ export default {
       return new Response(null, { status: 204, headers: corsHeaders(lock.allowedOrigin, true) });
     }
 
-    if (request.method !== 'GET' && request.method !== 'HEAD') {
+    if (request.method !== 'GET' && request.method !== 'HEAD' && request.method !== 'POST') {
       return new Response('Method Not Allowed', { status: 405 });
     }
 
@@ -633,6 +623,13 @@ export default {
       cleanHeaders[k] = v;
     }
 
+    if (request.method === 'POST') {
+      const reqCt = request.headers.get('content-type');
+      if (reqCt && !cleanHeaders['Content-Type'] && !cleanHeaders['content-type']) {
+        cleanHeaders['Content-Type'] = reqCt;
+      }
+    }
+
     const baseHeadersNoRange = { ...cleanHeaders };
     delete baseHeadersNoRange.Range;
     delete baseHeadersNoRange.range;
@@ -648,7 +645,7 @@ export default {
 
     const mParam = sp.get('m');
     const mSig = sp.get('msig');
-    if (mParam && mSig && (await verifySignature(ctx, mParam, mSig))) {
+    if (request.method !== 'POST' && mParam && mSig && (await verifySignature(ctx, mParam, mSig))) {
       const inlineManifest = await deobfuscateString(ctx, mParam);
       if (inlineManifest && inlineManifest.trimStart().startsWith('#EXTM3U')) {
         const rewritten = await rewritePlaylist(ctx, inlineManifest, targetUrl, workerBase, forwardHeaders, stParam);
@@ -665,16 +662,23 @@ export default {
     const looksLikePlaylist =
       /\.m3u8(\?|$)/i.test(targetUrl) ||
       /\/playlist(?:\.(?:m3u8|txt|jpg|jpeg|png|webp))?(\?|$)/i.test(targetUrl);
+    const isApiRelay =
+      request.method === 'POST' ||
+      targetUrl.includes('/backend/') ||
+      targetUrl.includes('/servers/');
 
-    if (!looksLikePlaylist && !cleanHeaders['Accept-Encoding'] && !cleanHeaders['accept-encoding']) {
+    if (!looksLikePlaylist && !isApiRelay && !cleanHeaders['Accept-Encoding'] && !cleanHeaders['accept-encoding']) {
       cleanHeaders['Accept-Encoding'] = 'identity';
     }
+
+    const reqBody = request.method === 'POST' ? await request.arrayBuffer() : undefined;
 
     const upstream = await fetch(targetUrl, {
       method: request.method,
       headers: cleanHeaders,
+      ...(reqBody !== undefined ? { body: reqBody } : {}),
       redirect: 'follow',
-      cf: looksLikePlaylist ? undefined : { cacheTtl: 3600, cacheEverything: true },
+      cf: looksLikePlaylist || isApiRelay ? undefined : { cacheTtl: 3600, cacheEverything: true },
     });
 
     if (upstream.status >= 400 && upstream.status !== 206) {
@@ -694,7 +698,7 @@ export default {
     }
 
     const ct = (upstream.headers.get('content-type') || '').toLowerCase();
-    const isM3u8 = ct.includes('mpegurl') || /\.m3u8(\?|$)/i.test(targetUrl);
+    const isM3u8 = request.method !== 'POST' && (ct.includes('mpegurl') || /\.m3u8(\?|$)/i.test(targetUrl));
 
     if (isM3u8 && upstream.body) {
       const text = await upstream.text();
@@ -709,6 +713,7 @@ export default {
     }
 
     if (
+      request.method !== 'POST' &&
       (ct.includes('text/plain') || ct.includes('javascript') || targetUrl.includes('playlist')) &&
       upstream.body
     ) {
@@ -773,7 +778,10 @@ export default {
     }
 
     const outHeaders = corsHeaders(lock.allowedOrigin, false, {
-      'Cache-Control': upstream.headers.get('cache-control') || 'private, max-age=3600',
+      'Cache-Control':
+        isApiRelay || ct.includes('application/json')
+          ? 'no-store'
+          : upstream.headers.get('cache-control') || 'private, max-age=3600',
     });
     for (const h of ['content-type', 'content-length', 'content-range', 'accept-ranges']) {
       const val = upstream.headers.get(h);
