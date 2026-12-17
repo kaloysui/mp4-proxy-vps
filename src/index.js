@@ -8,6 +8,22 @@ const BOT_UA_RE =
 const enc = new TextEncoder();
 const dec = new TextDecoder();
 const keyCache = new Map();
+const tokenDecodeCache = new Map();
+const obfTokenCache = new Map();
+const rawPlaylistCache = new Map();
+
+const MAX_TOKEN_CACHE = 2000;
+const MAX_PLAYLIST_CACHE = 400;
+const PLAYLIST_CACHE_TTL_MS = 5 * 60 * 1000;
+
+function setBoundedCache(map, key, val, maxEntries) {
+  if (map.size >= maxEntries) {
+    const oldest = map.keys().next().value;
+    if (oldest !== undefined) map.delete(oldest);
+  }
+  map.delete(key);
+  map.set(key, val);
+}
 
 function toB64Url(bytes) {
   let bin = '';
@@ -87,26 +103,39 @@ async function verifySignature(ctx, token, signature) {
 }
 
 async function obfuscateString(ctx, value) {
+  const cacheKey = `${ctx.keyTag}|${value}`;
+  const cached = obfTokenCache.get(cacheKey);
+  if (cached) return cached;
+
+  // Deterministic SIV-style IV + nonce so identical URLs keep identical proxy tokens (enables HTTP/edge cache hits)
+  const sivDigest = new Uint8Array(
+    await crypto.subtle.sign('HMAC', ctx.hmacKey, enc.encode(`siv|${value}`))
+  );
+  const iv = sivDigest.subarray(0, 12);
   const payload = JSON.stringify({
     u: value,
     mk: ctx.keyTag,
-    n: toB64Url(crypto.getRandomValues(new Uint8Array(4))),
+    n: toB64Url(sivDigest.subarray(12, 16)),
   });
-  const iv = crypto.getRandomValues(new Uint8Array(12));
   const encrypted = new Uint8Array(
     await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, ctx.aesKey, enc.encode(payload))
   );
-  // Node format is [iv(12) | authTag(16) | ciphertext], WebCrypto outputs [ciphertext | authTag(16)]
   const ctLen = encrypted.length - 16;
   const packed = new Uint8Array(12 + 16 + ctLen);
   packed.set(iv, 0);
   packed.set(encrypted.subarray(ctLen), 12);
   packed.set(encrypted.subarray(0, ctLen), 28);
-  return `v3.${toB64Url(packed)}`;
+  const token = `v3.${toB64Url(packed)}`;
+  setBoundedCache(obfTokenCache, cacheKey, token, MAX_TOKEN_CACHE);
+  return token;
 }
 
 async function deobfuscateString(ctx, token) {
   if (!token || !token.startsWith('v3.')) return '';
+  const cacheKey = `${ctx.keyTag}|${token}`;
+  const cached = tokenDecodeCache.get(cacheKey);
+  if (cached !== undefined) return cached;
+
   try {
     const buf = fromB64Url(token.slice(3));
     if (buf.length < 28) return '';
@@ -119,6 +148,7 @@ async function deobfuscateString(ctx, token) {
     const plainBuf = await crypto.subtle.decrypt({ name: 'AES-GCM', iv }, ctx.aesKey, combined);
     const parsed = JSON.parse(dec.decode(plainBuf));
     if (!parsed || typeof parsed.u !== 'string' || parsed.mk !== ctx.keyTag) return '';
+    setBoundedCache(tokenDecodeCache, cacheKey, parsed.u, MAX_TOKEN_CACHE);
     return parsed.u;
   } catch {
     return '';
@@ -249,6 +279,10 @@ function decodeDataM3u8Uri(rawUri) {
   } catch {
     return null;
   }
+}
+
+function isCacheablePlaylistText(text) {
+  return text.includes('#EXT-X-ENDLIST') || text.includes('#EXT-X-STREAM-INF');
 }
 
 async function rewritePlaylist(ctx, text, baseUrl, workerBase, forwardHeaders, stParam) {
@@ -649,11 +683,14 @@ export default {
       const inlineManifest = await deobfuscateString(ctx, mParam);
       if (inlineManifest && inlineManifest.trimStart().startsWith('#EXTM3U')) {
         const rewritten = await rewritePlaylist(ctx, inlineManifest, targetUrl, workerBase, forwardHeaders, stParam);
+        const cacheHeader = isCacheablePlaylistText(inlineManifest)
+          ? 'private, max-age=300'
+          : 'no-cache, no-store, must-revalidate';
         return new Response(request.method === 'HEAD' ? null : rewritten, {
           status: 200,
           headers: corsHeaders(lock.allowedOrigin, false, {
             'Content-Type': 'application/vnd.apple.mpegurl',
-            'Cache-Control': 'no-cache, no-store, must-revalidate',
+            'Cache-Control': cacheHeader,
           }),
         });
       }
@@ -667,6 +704,23 @@ export default {
       targetUrl.includes('/backend/') ||
       targetUrl.includes('/servers/');
 
+    // Fast isolate cache hit for VOD/Master playlists (skips upstream fetch completely)
+    const plCacheKey = `${targetUrl}|${hParam || ''}`;
+    if (request.method === 'GET' && !range && looksLikePlaylist && !isApiRelay) {
+      const cachedPl = rawPlaylistCache.get(plCacheKey);
+      if (cachedPl && cachedPl.expiresAt > Date.now()) {
+        const rewritten = await rewritePlaylist(ctx, cachedPl.text, targetUrl, workerBase, forwardHeaders, stParam);
+        return new Response(rewritten, {
+          status: 200,
+          headers: corsHeaders(lock.allowedOrigin, false, {
+            'Content-Type': 'application/vnd.apple.mpegurl',
+            'Cache-Control': 'private, max-age=300',
+          }),
+        });
+      }
+      if (cachedPl) rawPlaylistCache.delete(plCacheKey);
+    }
+
     if (!looksLikePlaylist && !isApiRelay && !cleanHeaders['Accept-Encoding'] && !cleanHeaders['accept-encoding']) {
       cleanHeaders['Accept-Encoding'] = 'identity';
     }
@@ -678,7 +732,9 @@ export default {
       headers: cleanHeaders,
       ...(reqBody !== undefined ? { body: reqBody } : {}),
       redirect: 'follow',
-      cf: looksLikePlaylist || isApiRelay ? undefined : { cacheTtl: 3600, cacheEverything: true },
+      cf: isApiRelay
+        ? undefined
+        : { cacheTtl: looksLikePlaylist ? 300 : 7200, cacheEverything: true },
     });
 
     if (upstream.status >= 400 && upstream.status !== 206) {
@@ -702,12 +758,19 @@ export default {
 
     if (isM3u8 && upstream.body) {
       const text = await upstream.text();
+      const cacheablePl = isCacheablePlaylistText(text);
+      if (cacheablePl && !range) {
+        setBoundedCache(rawPlaylistCache, plCacheKey, {
+          text,
+          expiresAt: Date.now() + PLAYLIST_CACHE_TTL_MS,
+        }, MAX_PLAYLIST_CACHE);
+      }
       const rewritten = await rewritePlaylist(ctx, text, targetUrl, workerBase, forwardHeaders, stParam);
       return new Response(rewritten, {
         status: 200,
         headers: corsHeaders(lock.allowedOrigin, false, {
           'Content-Type': 'application/vnd.apple.mpegurl',
-          'Cache-Control': 'no-cache, no-store, must-revalidate',
+          'Cache-Control': cacheablePl ? 'private, max-age=300' : 'no-cache, no-store, must-revalidate',
         }),
       });
     }
@@ -720,9 +783,17 @@ export default {
       const buf = new Uint8Array(await upstream.arrayBuffer());
       const head = dec.decode(buf.subarray(0, 64)).trimStart();
       if (head.startsWith('#EXTM3U')) {
+        const text = dec.decode(buf);
+        const cacheablePl = isCacheablePlaylistText(text);
+        if (cacheablePl && !range) {
+          setBoundedCache(rawPlaylistCache, plCacheKey, {
+            text,
+            expiresAt: Date.now() + PLAYLIST_CACHE_TTL_MS,
+          }, MAX_PLAYLIST_CACHE);
+        }
         const rewritten = await rewritePlaylist(
           ctx,
-          dec.decode(buf),
+          text,
           targetUrl,
           workerBase,
           forwardHeaders,
@@ -732,7 +803,7 @@ export default {
           status: 200,
           headers: corsHeaders(lock.allowedOrigin, false, {
             'Content-Type': 'application/vnd.apple.mpegurl',
-            'Cache-Control': 'no-cache, no-store, must-revalidate',
+            'Cache-Control': cacheablePl ? 'private, max-age=300' : 'no-cache, no-store, must-revalidate',
           }),
         });
       }
@@ -740,7 +811,7 @@ export default {
         status: upstream.status,
         headers: corsHeaders(lock.allowedOrigin, false, {
           'Content-Type': upstream.headers.get('content-type') || 'application/octet-stream',
-          'Cache-Control': upstream.headers.get('cache-control') || 'private, max-age=3600',
+          'Cache-Control': 'private, max-age=7200',
         }),
       });
     }
@@ -749,7 +820,7 @@ export default {
       const { stream, strippedBytes, isVtt } = await decodeXorA5Stream(upstream.body);
       const outHeaders = corsHeaders(lock.allowedOrigin, false, {
         'Content-Type': isVtt ? 'text/vtt; charset=utf-8' : 'application/octet-stream',
-        'Cache-Control': upstream.headers.get('cache-control') || 'private, max-age=3600',
+        'Cache-Control': 'private, max-age=7200',
       });
       const lenRaw = upstream.headers.get('content-length');
       if (lenRaw && Number.isFinite(Number(lenRaw)) && Number(lenRaw) >= strippedBytes) {
@@ -763,7 +834,7 @@ export default {
       if (overrideContentType) {
         const outHeaders = corsHeaders(lock.allowedOrigin, false, {
           'Content-Type': overrideContentType,
-          'Cache-Control': upstream.headers.get('cache-control') || 'private, max-age=3600',
+          'Cache-Control': 'private, max-age=7200',
         });
         if (exactContentLength !== null) outHeaders['Content-Length'] = String(exactContentLength);
         return new Response(stream, { status: upstream.status, headers: outHeaders });
@@ -772,7 +843,7 @@ export default {
         status: upstream.status,
         headers: corsHeaders(lock.allowedOrigin, false, {
           'Content-Type': ct || 'application/octet-stream',
-          'Cache-Control': upstream.headers.get('cache-control') || 'private, max-age=3600',
+          'Cache-Control': 'private, max-age=7200',
         }),
       });
     }
@@ -781,7 +852,7 @@ export default {
       'Cache-Control':
         isApiRelay || ct.includes('application/json')
           ? 'no-store'
-          : upstream.headers.get('cache-control') || 'private, max-age=3600',
+          : 'private, max-age=7200',
     });
     for (const h of ['content-type', 'content-length', 'content-range', 'accept-ranges']) {
       const val = upstream.headers.get(h);
