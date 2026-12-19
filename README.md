@@ -1,38 +1,12 @@
 # MP4 Proxy Worker
 
-Cloudflare Worker that proxies MP4 video requests. Restricted to `1embed.cc` origin/referer.
+The proxy functionality in this Cloudflare Worker has been disabled. All requests return `410 Gone` and no longer contact upstream URLs or rewrite media playlists.
 
-## Endpoints
-
-- `GET /mp4-proxy?url=<target>` — proxy an MP4 video.
-- `HEAD /mp4-proxy?url=<target>` — proxy headers only.
-- `OPTIONS /mp4-proxy` — CORS preflight.
-
-## Query parameters
-
-- `url` (required) — target MP4 URL to proxy.
-- `ref` (optional) — custom `Referer` sent upstream.
-- `origin` (optional) — custom `Origin` sent upstream.
-
-## Local development
+To deploy the disabled Worker, run:
 
 ```bash
 npm install
-npm run dev
-```
-
-## Deploy
-
-1. Update the route pattern in `wrangler.toml` to your domain.
-2. Run:
-
-```bash
 npm run deploy
 ```
 
-## Notes
-
-- Only requests from `1embed.cc` are allowed.
-- MP4 video files only — HLS / `.m3u8` playlists are not supported and are not rewritten.
-- Upstream `User-Agent` is randomly rotated from a small list of realistic desktop and mobile browser strings on every request.
-- On upstream `403` or `5xx` responses, the Worker retries once with a different random `User-Agent`. `404` responses are not retried.
+Deploying this change updates the configured Worker. It does not delete the Cloudflare Worker or its routes from the Cloudflare account.
