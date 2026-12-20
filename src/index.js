@@ -5,9 +5,29 @@ const DEFAULT_UA =
 const BOT_UA_RE =
   /\b(curl|wget|python-requests|python-urllib|urllib3|python\/|httpx|aiohttp|scrapy|go-http-client|libwww-perl|perl|ruby|php\/|java\/|okhttp|apache-httpclient|axios|node-fetch|undici|got\/|postmanruntime|insomnia|httpie|mechanize|phantomjs|slimerjs|headlesschrome|playwright|puppeteer|selenium|webdriver|cypress|jsdom|happydom|colly|reqwest|restsharp|cfscrape|cloudscraper|zenrows|scrapingbee|apify)\b/i;
 
+const MAX_PLAYLIST_BYTES = 4 * 1024 * 1024;
+const PLAYLIST_CACHE_TTL_MS = 45_000;
+const REWRITE_BATCH_SIZE = 128;
+
 const enc = new TextEncoder();
 const dec = new TextDecoder();
+
 const keyCache = new Map();
+const uaTagCache = new Map();
+const verifiedGuardCache = new Map();
+const verifiedTargetCache = new Map();
+const decodedHeaderCache = new Map();
+const rawPlaylistCache = new Map();
+const inflightPlaylistCache = new Map();
+
+function setBounded(map, key, val, maxEntries) {
+  if (map.size >= maxEntries) {
+    const oldest = map.keys().next().value;
+    if (oldest !== undefined) map.delete(oldest);
+  }
+  map.delete(key);
+  map.set(key, val);
+}
 
 function toB64Url(bytes) {
   let bin = '';
@@ -37,14 +57,17 @@ async function getCryptoCtx(env) {
   const cacheId = `${masterKey}|${guardOverride}`;
   if (keyCache.has(cacheId)) return keyCache.get(cacheId);
 
-  const mkHash = new Uint8Array(await crypto.subtle.digest('SHA-256', enc.encode(`nfx-mk|${masterKey}`)));
-  const keyTag = toB64Url(mkHash).slice(0, 12);
+  const [mkHashBuf, aesRaw, hmacRaw] = await Promise.all([
+    crypto.subtle.digest('SHA-256', enc.encode(`nfx-mk|${masterKey}`)),
+    crypto.subtle.digest('SHA-256', enc.encode(`nfx-perm-enc|${masterKey}`)),
+    crypto.subtle.digest('SHA-256', enc.encode(`nfx-perm-hmac|${masterKey}`)),
+  ]);
 
-  const aesRaw = await crypto.subtle.digest('SHA-256', enc.encode(`nfx-perm-enc|${masterKey}`));
-  const aesKey = await crypto.subtle.importKey('raw', aesRaw, { name: 'AES-GCM' }, false, ['encrypt', 'decrypt']);
-
-  const hmacRaw = await crypto.subtle.digest('SHA-256', enc.encode(`nfx-perm-hmac|${masterKey}`));
-  const hmacKey = await crypto.subtle.importKey('raw', hmacRaw, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  const keyTag = toB64Url(new Uint8Array(mkHashBuf)).slice(0, 12);
+  const [aesKey, hmacKey] = await Promise.all([
+    crypto.subtle.importKey('raw', aesRaw, { name: 'AES-GCM' }, false, ['encrypt', 'decrypt']),
+    crypto.subtle.importKey('raw', hmacRaw, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']),
+  ]);
 
   let guardSecret = guardOverride;
   if (!guardSecret) {
@@ -67,7 +90,7 @@ async function getCryptoCtx(env) {
   );
 
   const ctx = { keyTag, aesKey, hmacKey, guardHmacKey };
-  keyCache.set(cacheId, ctx);
+  setBounded(keyCache, cacheId, ctx, 8);
   return ctx;
 }
 
@@ -87,16 +110,13 @@ async function verifySignature(ctx, token, signature) {
 }
 
 async function obfuscateString(ctx, value) {
-  const payload = JSON.stringify({
-    u: value,
-    mk: ctx.keyTag,
-    n: toB64Url(crypto.getRandomValues(new Uint8Array(4))),
-  });
-  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const rand = crypto.getRandomValues(new Uint8Array(16));
+  const iv = rand.subarray(0, 12);
+  const nonce = toB64Url(rand.subarray(12, 16));
+  const payload = JSON.stringify({ u: value, mk: ctx.keyTag, n: nonce });
   const encrypted = new Uint8Array(
     await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, ctx.aesKey, enc.encode(payload))
   );
-  // Node format is [iv(12) | authTag(16) | ciphertext], WebCrypto outputs [ciphertext | authTag(16)]
   const ctLen = encrypted.length - 16;
   const packed = new Uint8Array(12 + 16 + ctLen);
   packed.set(iv, 0);
@@ -125,24 +145,44 @@ async function deobfuscateString(ctx, token) {
   }
 }
 
+async function getUaTag(ua) {
+  const key = ua || 'unknown-ua';
+  const cached = uaTagCache.get(key);
+  if (cached) return cached;
+  const uaHash = new Uint8Array(await crypto.subtle.digest('SHA-256', enc.encode(key)));
+  const tag = toB64Url(uaHash).slice(0, 8);
+  setBounded(uaTagCache, key, tag, 256);
+  return tag;
+}
+
 async function verifyGuardToken(ctx, token, ua) {
   if (!token || typeof token !== 'string') return false;
-  const parts = token.trim().split('.');
+  const trimmed = token.trim();
+  const parts = trimmed.split('.');
   if (parts.length !== 6) return false;
   const [ver, expStr, ipTag, uaTag, nonce, sig] = parts;
   if (ver !== 'g1' || !expStr || !ipTag || !uaTag || !nonce || !sig) return false;
   const exp = Number(expStr);
-  if (!Number.isFinite(exp) || exp <= Math.floor(Date.now() / 1000)) return false;
+  const nowSec = Math.floor(Date.now() / 1000);
+  if (!Number.isFinite(exp) || exp <= nowSec) return false;
 
-  const uaHash = new Uint8Array(await crypto.subtle.digest('SHA-256', enc.encode(ua || 'unknown-ua')));
-  const expectedUaTag = toB64Url(uaHash).slice(0, 8);
+  const expectedUaTag = await getUaTag(ua);
   if (!timingSafeEqualStr(uaTag, expectedUaTag)) return false;
+
+  const cacheKey = `${ctx.keyTag}|${trimmed}|${expectedUaTag}`;
+  const cachedExp = verifiedGuardCache.get(cacheKey);
+  if (cachedExp && cachedExp > nowSec) {
+    return true;
+  }
 
   const payload = `${ver}.${expStr}.${ipTag}.${uaTag}.${nonce}`;
   const expectedSig = toB64Url(
     new Uint8Array(await crypto.subtle.sign('HMAC', ctx.guardHmacKey, enc.encode(`zxc-g|${payload}`)))
   );
-  return timingSafeEqualStr(sig, expectedSig);
+  if (!timingSafeEqualStr(sig, expectedSig)) return false;
+
+  setBounded(verifiedGuardCache, cacheKey, Math.min(exp, nowSec + 300), 512);
+  return true;
 }
 
 function stripPort(host) {
@@ -155,13 +195,23 @@ function stripPort(host) {
   return first.replace(/:\d+$/, '');
 }
 
-function isAllowedHost(hostname) {
+function isAllowedHost(hostname, env) {
   const clean = stripPort(hostname);
   if (!clean) return false;
-  return clean === '1embed.lol' || clean === 'www.1embed.lol' || clean.endsWith('.1embed.lol');
+  if (clean === '1embed.lol' || clean === 'www.1embed.lol' || clean.endsWith('.1embed.lol')) {
+    return true;
+  }
+  const extra = (env?.ALLOWED_HOSTS || '').trim();
+  if (!extra) return false;
+  for (const entry of extra.split(/[\s,]+/)) {
+    const h = stripPort(entry);
+    if (!h) continue;
+    if (clean === h || clean.endsWith(`.${h}`)) return true;
+  }
+  return false;
 }
 
-function verifyOriginLock(request) {
+function verifyOriginLock(request, env) {
   const h = request.headers;
   const secMode = (h.get('sec-fetch-mode') || '').toLowerCase();
   const secDest = (h.get('sec-fetch-dest') || '').toLowerCase();
@@ -192,7 +242,7 @@ function verifyOriginLock(request) {
     return { ok: false, allowedOrigin: null };
   }
   const candidate = originHost || refererHost;
-  if (!candidate || !isAllowedHost(candidate)) {
+  if (!candidate || !isAllowedHost(candidate, env)) {
     return { ok: false, allowedOrigin: null };
   }
   try {
@@ -251,25 +301,82 @@ function decodeDataM3u8Uri(rawUri) {
   }
 }
 
-async function rewritePlaylist(ctx, text, baseUrl, workerBase, forwardHeaders, stParam) {
+function isCacheablePlaylist(rawText) {
+  return (
+    rawText.includes('#EXT-X-ENDLIST') ||
+    rawText.includes('#EXT-X-STREAM-INF:') ||
+    /#EXT-X-PLAYLIST-TYPE:\s*VOD/i.test(rawText)
+  );
+}
+
+async function fetchAndCachePlaylist(targetUrl, cacheKey, cleanHeaders) {
+  const now = Date.now();
+  const cached = rawPlaylistCache.get(cacheKey);
+  if (cached && cached.expiresAt > now) {
+    return cached.text;
+  }
+  const inflight = inflightPlaylistCache.get(cacheKey);
+  if (inflight) return inflight;
+
+  const task = (async () => {
+    try {
+      const res = await fetch(targetUrl, {
+        method: 'GET',
+        headers: cleanHeaders,
+        redirect: 'follow',
+      });
+      if (!res.ok) {
+        await res.body?.cancel().catch(() => {});
+        return null;
+      }
+      const text = await res.text();
+      if (!text.trimStart().startsWith('#EXTM3U') || text.length > MAX_PLAYLIST_BYTES) {
+        return null;
+      }
+      if (isCacheablePlaylist(text)) {
+        setBounded(
+          rawPlaylistCache,
+          cacheKey,
+          { text, expiresAt: Date.now() + PLAYLIST_CACHE_TTL_MS },
+          64
+        );
+      }
+      return text;
+    } catch {
+      return null;
+    } finally {
+      inflightPlaylistCache.delete(cacheKey);
+    }
+  })();
+
+  inflightPlaylistCache.set(cacheKey, task);
+  return task;
+}
+
+async function rewritePlaylist(ctx, text, baseUrl, workerBase, forwardHeaders, hParamExisting, stParam) {
   let rbParam = null;
   try {
     rbParam = new URL(baseUrl).searchParams.get('_rb');
   } catch {}
 
-  const encH = Object.keys(forwardHeaders).length > 0 ? await obfuscateString(ctx, JSON.stringify(forwardHeaders)) : '';
+  const encH =
+    hParamExisting ||
+    (Object.keys(forwardHeaders).length > 0
+      ? await obfuscateString(ctx, JSON.stringify(forwardHeaders))
+      : '');
+  const hSuffix = encH ? `&h=${encH}` : '';
+  const stSuffix = stParam ? `&st=${encodeURIComponent(stParam)}` : '';
 
   const makeProxyUrl = async (targetUrl, inlineText = '') => {
     const d = await obfuscateString(ctx, targetUrl);
     const sig = await signToken(ctx, d);
-    let url = `${workerBase}?d=${d}&sig=${sig}`;
-    if (encH) url += `&h=${encH}`;
+    let url = `${workerBase}?d=${d}&sig=${sig}${hSuffix}`;
     if (inlineText) {
       const m = await obfuscateString(ctx, inlineText);
       const msig = await signToken(ctx, m);
       url += `&m=${encodeURIComponent(m)}&msig=${encodeURIComponent(msig)}`;
     }
-    if (stParam) url += `&st=${encodeURIComponent(stParam)}`;
+    if (stSuffix) url += stSuffix;
     return url;
   };
 
@@ -280,13 +387,44 @@ async function rewritePlaylist(ctx, text, baseUrl, workerBase, forwardHeaders, s
   };
 
   const lines = text.split('\n');
-  const out = [];
-  for (const line of lines) {
-    const trimmed = line.trim();
-    if (!trimmed) {
-      out.push(line);
-      continue;
+  const isMaster = text.includes('#EXT-X-STREAM-INF:');
+  const masterVariants = [];
+  let defaultAudioUrl = '';
+  let firstAudioUrl = '';
+  let pendingBandwidth = 0;
+
+  if (isMaster) {
+    for (const rawLine of lines) {
+      const trimmed = rawLine.trim();
+      if (!trimmed) continue;
+      if (trimmed.startsWith('#EXT-X-STREAM-INF:')) {
+        const bwMatch = trimmed.match(/BANDWIDTH=(\d+)/i);
+        pendingBandwidth = bwMatch ? parseInt(bwMatch[1], 10) || 0 : 0;
+        continue;
+      }
+      if (trimmed.startsWith('#EXT-X-MEDIA:')) {
+        const isAudio = /TYPE=AUDIO/i.test(trimmed);
+        const match = trimmed.match(/URI="([^"]+)"/);
+        if (isAudio && match && !/^(?:data:|blob:)/i.test(match[1].trim())) {
+          try {
+            const resolvedAudio = resolveUpstream(match[1]);
+            if (!firstAudioUrl) firstAudioUrl = resolvedAudio;
+            if (/DEFAULT=YES/i.test(trimmed) && !defaultAudioUrl) defaultAudioUrl = resolvedAudio;
+          } catch {}
+        }
+        continue;
+      }
+      if (trimmed.startsWith('#') || /^(?:data:|blob:)/i.test(trimmed)) continue;
+      try {
+        masterVariants.push({ url: resolveUpstream(trimmed), bandwidth: pendingBandwidth });
+        pendingBandwidth = 0;
+      } catch {}
     }
+  }
+
+  const processLine = async (line) => {
+    const trimmed = line.trim();
+    if (!trimmed) return line;
 
     if (
       trimmed.startsWith('#EXT-X-KEY:') ||
@@ -294,50 +432,64 @@ async function rewritePlaylist(ctx, text, baseUrl, workerBase, forwardHeaders, s
       trimmed.startsWith('#EXT-X-MEDIA:')
     ) {
       const match = trimmed.match(/URI="([^"]+)"/);
-      if (!match) {
-        out.push(line);
-        continue;
-      }
+      if (!match) return line;
       const uriMatch = match[1];
       const cleanUri = uriMatch.trim();
       if (/^(?:data:|blob:)/i.test(cleanUri)) {
         const decodedChild = decodeDataM3u8Uri(cleanUri);
         if (decodedChild) {
           const proxyUrl = await makeProxyUrl(baseUrl, decodedChild);
-          out.push(trimmed.replace(/URI="([^"]+)"/, `URI="${proxyUrl}"`));
-          continue;
+          return trimmed.replace(/URI="([^"]+)"/, `URI="${proxyUrl}"`);
         }
-        out.push(line);
-        continue;
+        return line;
       }
       try {
         const proxyUrl = await makeProxyUrl(resolveUpstream(uriMatch));
-        out.push(trimmed.replace(/URI="([^"]+)"/, `URI="${proxyUrl}"`));
+        return trimmed.replace(/URI="([^"]+)"/, `URI="${proxyUrl}"`);
       } catch {
-        out.push(line);
+        return line;
       }
-      continue;
     }
 
-    if (trimmed.startsWith('#')) {
-      out.push(line);
-      continue;
-    }
+    if (trimmed.startsWith('#')) return line;
 
     if (/^(?:data:|blob:)/i.test(trimmed)) {
       const decodedChild = decodeDataM3u8Uri(trimmed);
-      out.push(decodedChild ? await makeProxyUrl(baseUrl, decodedChild) : line);
-      continue;
+      return decodedChild ? await makeProxyUrl(baseUrl, decodedChild) : line;
     }
 
     try {
-      out.push(await makeProxyUrl(resolveUpstream(trimmed)));
+      return await makeProxyUrl(resolveUpstream(trimmed));
     } catch {
-      out.push(line);
+      return line;
+    }
+  };
+
+  const out = new Array(lines.length);
+  for (let i = 0; i < lines.length; i += REWRITE_BATCH_SIZE) {
+    const end = Math.min(i + REWRITE_BATCH_SIZE, lines.length);
+    const batch = [];
+    for (let j = i; j < end; j++) {
+      batch.push(processLine(lines[j]));
+    }
+    const resolved = await Promise.all(batch);
+    for (let j = 0; j < resolved.length; j++) {
+      out[i + j] = resolved[j];
     }
   }
 
-  return out.join('\n');
+  const prefetchChildUrls = [];
+  if (masterVariants.length > 0) {
+    const sorted = [...masterVariants].sort((a, b) => b.bandwidth - a.bandwidth);
+    const primary = sorted.find((v) => v.bandwidth > 0 && v.bandwidth <= 4_500_000) || sorted[0];
+    if (primary) prefetchChildUrls.push(primary.url);
+    const chosenAudio = defaultAudioUrl || firstAudioUrl;
+    if (chosenAudio && !prefetchChildUrls.includes(chosenAudio)) {
+      prefetchChildUrls.push(chosenAudio);
+    }
+  }
+
+  return { rewritten: out.join('\n'), prefetchChildUrls };
 }
 
 function findPngEndOffset(buf) {
@@ -366,12 +518,19 @@ function xorInPlace(chunk) {
   return chunk;
 }
 
+function xorCopy(chunk) {
+  const out = new Uint8Array(chunk.byteLength);
+  for (let i = 0; i < chunk.byteLength; i++) out[i] = chunk[i] ^ 0xa5;
+  return out;
+}
+
 async function decodeXorA5Stream(body) {
   const reader = body.getReader();
   const chunks = [];
   let total = 0;
   let pngOffset = null;
   let ended = false;
+  let checkedNonPng = false;
 
   while (total < 256 * 1024) {
     const { done, value } = await reader.read();
@@ -382,17 +541,45 @@ async function decodeXorA5Stream(body) {
     if (!value || value.byteLength === 0) continue;
     chunks.push(value);
     total += value.byteLength;
-    const merged = concatBytes(chunks, total);
-    if (merged.byteLength >= 8) {
-      const found = findPngEndOffset(merged);
+
+    if (!checkedNonPng && total >= 8) {
+      const head = chunks.length === 1 ? chunks[0] : concatBytes(chunks, total);
+      const isPng =
+        head[0] === 0x89 && head[1] === 0x50 && head[2] === 0x4e && head[3] === 0x47 &&
+        head[4] === 0x0d && head[5] === 0x0a && head[6] === 0x1a && head[7] === 0x0a;
+      checkedNonPng = true;
+      if (!isPng) {
+        pngOffset = 0;
+        break;
+      }
+      const found = findPngEndOffset(head);
       if (found !== null) {
         pngOffset = found;
-        if (found === 0 || merged.byteLength > found) break;
+        if (head.byteLength > found) break;
+      }
+    } else if (checkedNonPng) {
+      let hasIend = false;
+      for (let i = 0; i + 3 < value.byteLength; i++) {
+        if (value[i] === 0x49 && value[i + 1] === 0x45 && value[i + 2] === 0x4e && value[i + 3] === 0x44) {
+          hasIend = true;
+          break;
+        }
+      }
+      if (hasIend || total >= 256 * 1024) {
+        const merged = concatBytes(chunks, total);
+        const found = findPngEndOffset(merged);
+        if (found !== null) {
+          pngOffset = found;
+          if (merged.byteLength > found) break;
+        }
       }
     }
   }
 
   const combined = concatBytes(chunks, total);
+  if (pngOffset === null && combined.byteLength >= 8) {
+    pngOffset = findPngEndOffset(combined);
+  }
   const strippedBytes = pngOffset !== null && pngOffset <= combined.byteLength ? pngOffset : 0;
   const firstPayload = xorInPlace(combined.slice(strippedBytes));
   const isVtt =
@@ -418,7 +605,7 @@ async function decodeXorA5Stream(body) {
         controller.close();
         return;
       }
-      if (value && value.byteLength > 0) controller.enqueue(xorInPlace(new Uint8Array(value)));
+      if (value && value.byteLength > 0) controller.enqueue(xorCopy(value));
     },
     async cancel() {
       try { await reader.cancel(); } catch {}
@@ -441,11 +628,11 @@ async function inspectImageSegment(body) {
     chunks.push(first.value);
     total += first.value.byteLength;
     if (
-      total < 128 &&
+      total < 512 &&
       first.value.byteLength >= 4 &&
       first.value[0] === 0x89 && first.value[1] === 0x50 && first.value[2] === 0x4e && first.value[3] === 0x47
     ) {
-      while (total < 128) {
+      while (total < 512) {
         const next = await reader.read();
         if (next.done) { ended = true; break; }
         if (!next.value || next.value.byteLength === 0) continue;
@@ -542,6 +729,35 @@ async function inspectImageSegment(body) {
   return { stream, overrideContentType, exactContentLength: exactTsLength };
 }
 
+function createPrefixedStream(firstChunks, reader, streamEnded = false) {
+  let sentFirst = false;
+  return new ReadableStream({
+    async pull(controller) {
+      if (!sentFirst) {
+        sentFirst = true;
+        for (const chunk of firstChunks) {
+          if (chunk && chunk.byteLength > 0) controller.enqueue(chunk);
+        }
+        if (streamEnded) {
+          reader.releaseLock();
+          controller.close();
+        }
+        return;
+      }
+      const { done, value } = await reader.read();
+      if (done) {
+        reader.releaseLock();
+        controller.close();
+        return;
+      }
+      if (value && value.byteLength > 0) controller.enqueue(value);
+    },
+    async cancel() {
+      try { await reader.cancel(); } catch {}
+    },
+  });
+}
+
 function concatBytes(chunks, total) {
   if (chunks.length === 0) return new Uint8Array(0);
   if (chunks.length === 1) return chunks[0];
@@ -555,13 +771,13 @@ function concatBytes(chunks, total) {
 }
 
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, execCtx) {
     const reqUrl = new URL(request.url);
     if (reqUrl.pathname !== '/v' && reqUrl.pathname !== '/') {
       return new Response('Not Found', { status: 404 });
     }
 
-    const lock = verifyOriginLock(request);
+    const lock = verifyOriginLock(request, env);
     if (request.method === 'OPTIONS') {
       if (!lock.ok) return new Response(null, { status: 403 });
       return new Response(null, { status: 204, headers: corsHeaders(lock.allowedOrigin, true) });
@@ -590,27 +806,48 @@ export default {
 
     const d = sp.get('d');
     const sig = sp.get('sig');
-    if (!d || !sig || !(await verifySignature(ctx, d, sig))) {
+    if (!d || !sig) {
       return Response.json(
         { error: 'Forbidden', code: 'FORBIDDEN' },
         { status: 403, headers: corsHeaders(lock.allowedOrigin) }
       );
     }
 
-    const targetUrl = await deobfuscateString(ctx, d);
-    if (!targetUrl || !isSafeUpstreamUrl(targetUrl)) {
-      return Response.json({ error: 'Invalid target URL' }, { status: 400 });
+    const targetCacheKey = `${ctx.keyTag}|${d}|${sig}`;
+    let targetUrl = verifiedTargetCache.get(targetCacheKey);
+    if (!targetUrl) {
+      if (!(await verifySignature(ctx, d, sig))) {
+        return Response.json(
+          { error: 'Forbidden', code: 'FORBIDDEN' },
+          { status: 403, headers: corsHeaders(lock.allowedOrigin) }
+        );
+      }
+      targetUrl = await deobfuscateString(ctx, d);
+      if (!targetUrl || !isSafeUpstreamUrl(targetUrl)) {
+        return Response.json({ error: 'Invalid target URL' }, { status: 400 });
+      }
+      setBounded(verifiedTargetCache, targetCacheKey, targetUrl, 2000);
     }
 
-    let upstreamHeaders = { 'User-Agent': DEFAULT_UA };
+    const upstreamHeaders = { 'User-Agent': DEFAULT_UA };
     const hParam = sp.get('h');
     if (hParam) {
-      const rawH = await deobfuscateString(ctx, hParam);
-      if (rawH) {
-        try {
-          const parsed = JSON.parse(rawH);
-          if (parsed && typeof parsed === 'object') upstreamHeaders = { ...upstreamHeaders, ...parsed };
-        } catch {}
+      const hCacheKey = `${ctx.keyTag}|${hParam}`;
+      let parsedHeaders = decodedHeaderCache.get(hCacheKey);
+      if (!parsedHeaders) {
+        const rawH = await deobfuscateString(ctx, hParam);
+        if (rawH) {
+          try {
+            const parsed = JSON.parse(rawH);
+            if (parsed && typeof parsed === 'object') {
+              parsedHeaders = parsed;
+              setBounded(decodedHeaderCache, hCacheKey, parsedHeaders, 256);
+            }
+          } catch {}
+        }
+      }
+      if (parsedHeaders) {
+        Object.assign(upstreamHeaders, parsedHeaders);
       }
     }
 
@@ -643,12 +880,34 @@ export default {
     };
     const workerBase = `${reqUrl.origin}/v`;
 
+    const scheduleChildPrefetch = (childUrls) => {
+      if (!execCtx?.waitUntil || !childUrls || childUrls.length === 0) return;
+      for (const childUrl of childUrls) {
+        if (!isSafeUpstreamUrl(childUrl)) continue;
+        const childCacheKey = `${childUrl}|${hParam || ''}`;
+        const existing = rawPlaylistCache.get(childCacheKey);
+        if ((existing && existing.expiresAt > Date.now()) || inflightPlaylistCache.has(childCacheKey)) {
+          continue;
+        }
+        execCtx.waitUntil(fetchAndCachePlaylist(childUrl, childCacheKey, baseHeadersNoRange));
+      }
+    };
+
     const mParam = sp.get('m');
     const mSig = sp.get('msig');
     if (request.method !== 'POST' && mParam && mSig && (await verifySignature(ctx, mParam, mSig))) {
       const inlineManifest = await deobfuscateString(ctx, mParam);
       if (inlineManifest && inlineManifest.trimStart().startsWith('#EXTM3U')) {
-        const rewritten = await rewritePlaylist(ctx, inlineManifest, targetUrl, workerBase, forwardHeaders, stParam);
+        const { rewritten, prefetchChildUrls } = await rewritePlaylist(
+          ctx,
+          inlineManifest,
+          targetUrl,
+          workerBase,
+          forwardHeaders,
+          hParam || '',
+          stParam
+        );
+        scheduleChildPrefetch(prefetchChildUrls);
         return new Response(request.method === 'HEAD' ? null : rewritten, {
           status: 200,
           headers: corsHeaders(lock.allowedOrigin, false, {
@@ -666,6 +925,30 @@ export default {
       request.method === 'POST' ||
       targetUrl.includes('/backend/') ||
       targetUrl.includes('/servers/');
+
+    const playlistCacheKey = `${targetUrl}|${hParam || ''}`;
+    if (request.method === 'GET' && !range && looksLikePlaylist) {
+      const cachedPlaylist = rawPlaylistCache.get(playlistCacheKey);
+      if (cachedPlaylist && cachedPlaylist.expiresAt > Date.now()) {
+        const { rewritten, prefetchChildUrls } = await rewritePlaylist(
+          ctx,
+          cachedPlaylist.text,
+          targetUrl,
+          workerBase,
+          forwardHeaders,
+          hParam || '',
+          stParam
+        );
+        scheduleChildPrefetch(prefetchChildUrls);
+        return new Response(rewritten, {
+          status: 200,
+          headers: corsHeaders(lock.allowedOrigin, false, {
+            'Content-Type': 'application/vnd.apple.mpegurl',
+            'Cache-Control': 'no-cache, no-store, must-revalidate',
+          }),
+        });
+      }
+    }
 
     if (!looksLikePlaylist && !isApiRelay && !cleanHeaders['Accept-Encoding'] && !cleanHeaders['accept-encoding']) {
       cleanHeaders['Accept-Encoding'] = 'identity';
@@ -702,7 +985,24 @@ export default {
 
     if (isM3u8 && upstream.body) {
       const text = await upstream.text();
-      const rewritten = await rewritePlaylist(ctx, text, targetUrl, workerBase, forwardHeaders, stParam);
+      if (isCacheablePlaylist(text) && text.length <= MAX_PLAYLIST_BYTES) {
+        setBounded(
+          rawPlaylistCache,
+          playlistCacheKey,
+          { text, expiresAt: Date.now() + PLAYLIST_CACHE_TTL_MS },
+          64
+        );
+      }
+      const { rewritten, prefetchChildUrls } = await rewritePlaylist(
+        ctx,
+        text,
+        targetUrl,
+        workerBase,
+        forwardHeaders,
+        hParam || '',
+        stParam
+      );
+      scheduleChildPrefetch(prefetchChildUrls);
       return new Response(rewritten, {
         status: 200,
         headers: corsHeaders(lock.allowedOrigin, false, {
@@ -717,17 +1017,61 @@ export default {
       (ct.includes('text/plain') || ct.includes('javascript') || targetUrl.includes('playlist')) &&
       upstream.body
     ) {
-      const buf = new Uint8Array(await upstream.arrayBuffer());
-      const head = dec.decode(buf.subarray(0, 64)).trimStart();
+      const reader = upstream.body.getReader();
+      const headChunks = [];
+      let total = 0;
+      let ended = false;
+      while (total < 16) {
+        const next = await reader.read();
+        if (next.done) {
+          ended = true;
+          break;
+        }
+        if (next.value && next.value.byteLength > 0) {
+          headChunks.push(next.value);
+          total += next.value.byteLength;
+        }
+      }
+      const headSample = concatBytes(headChunks, total);
+      const head = dec.decode(headSample.subarray(0, 64)).trimStart();
       if (head.startsWith('#EXTM3U')) {
-        const rewritten = await rewritePlaylist(
+        if (!ended) {
+          while (true) {
+            const next = await reader.read();
+            if (next.done) break;
+            if (next.value && next.value.byteLength > 0) {
+              total += next.value.byteLength;
+              if (total > MAX_PLAYLIST_BYTES) {
+                await reader.cancel().catch(() => {});
+                return new Response('Playlist too large', {
+                  status: 413,
+                  headers: corsHeaders(lock.allowedOrigin),
+                });
+              }
+              headChunks.push(next.value);
+            }
+          }
+        }
+        reader.releaseLock();
+        const text = dec.decode(concatBytes(headChunks, total));
+        if (isCacheablePlaylist(text) && text.length <= MAX_PLAYLIST_BYTES) {
+          setBounded(
+            rawPlaylistCache,
+            playlistCacheKey,
+            { text, expiresAt: Date.now() + PLAYLIST_CACHE_TTL_MS },
+            64
+          );
+        }
+        const { rewritten, prefetchChildUrls } = await rewritePlaylist(
           ctx,
-          dec.decode(buf),
+          text,
           targetUrl,
           workerBase,
           forwardHeaders,
+          hParam || '',
           stParam
         );
+        scheduleChildPrefetch(prefetchChildUrls);
         return new Response(rewritten, {
           status: 200,
           headers: corsHeaders(lock.allowedOrigin, false, {
@@ -736,12 +1080,18 @@ export default {
           }),
         });
       }
-      return new Response(buf, {
+
+      const passthroughHeaders = corsHeaders(lock.allowedOrigin, false, {
+        'Content-Type': upstream.headers.get('content-type') || 'application/octet-stream',
+        'Cache-Control': upstream.headers.get('cache-control') || 'private, max-age=3600',
+      });
+      for (const h of ['content-length', 'content-range', 'accept-ranges']) {
+        const val = upstream.headers.get(h);
+        if (val) passthroughHeaders[h] = val;
+      }
+      return new Response(createPrefixedStream(headChunks, reader, ended), {
         status: upstream.status,
-        headers: corsHeaders(lock.allowedOrigin, false, {
-          'Content-Type': upstream.headers.get('content-type') || 'application/octet-stream',
-          'Cache-Control': upstream.headers.get('cache-control') || 'private, max-age=3600',
-        }),
+        headers: passthroughHeaders,
       });
     }
 
