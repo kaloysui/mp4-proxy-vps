@@ -513,6 +513,14 @@ function findPngEndOffset(buf) {
   return null;
 }
 
+function isRiffWebpBytes(buf) {
+  return (
+    buf.byteLength >= 12 &&
+    buf[0] === 0x52 && buf[1] === 0x49 && buf[2] === 0x46 && buf[3] === 0x46 &&
+    buf[8] === 0x57 && buf[9] === 0x45 && buf[10] === 0x42 && buf[11] === 0x50
+  );
+}
+
 function xorInPlace(chunk) {
   for (let i = 0; i < chunk.byteLength; i++) chunk[i] ^= 0xa5;
   return chunk;
@@ -615,7 +623,7 @@ async function decodeXorA5Stream(body) {
   return { stream, strippedBytes, isVtt };
 }
 
-async function inspectImageSegment(body) {
+async function inspectImageSegment(body, ct = '') {
   const reader = body.getReader();
   const chunks = [];
   let total = 0;
@@ -627,12 +635,12 @@ async function inspectImageSegment(body) {
   } else {
     chunks.push(first.value);
     total += first.value.byteLength;
-    if (
-      total < 512 &&
+    const isPngStart =
       first.value.byteLength >= 4 &&
-      first.value[0] === 0x89 && first.value[1] === 0x50 && first.value[2] === 0x4e && first.value[3] === 0x47
-    ) {
-      while (total < 512) {
+      first.value[0] === 0x89 && first.value[1] === 0x50 && first.value[2] === 0x4e && first.value[3] === 0x47;
+    const minPeek = isPngStart ? 512 : 192;
+    if (total < minPeek) {
+      while (total < minPeek) {
         const next = await reader.read();
         if (next.done) { ended = true; break; }
         if (!next.value || next.value.byteLength === 0) continue;
@@ -647,10 +655,11 @@ async function inspectImageSegment(body) {
   let exactTsLength = null;
   let overrideContentType = null;
 
-  if (
+  const isPng =
     combined.byteLength >= 8 &&
-    combined[0] === 0x89 && combined[1] === 0x50 && combined[2] === 0x4e && combined[3] === 0x47
-  ) {
+    combined[0] === 0x89 && combined[1] === 0x50 && combined[2] === 0x4e && combined[3] === 0x47;
+
+  if (isPng) {
     const view = new DataView(combined.buffer, combined.byteOffset, combined.byteLength);
     let pos = 8;
     while (pos + 12 <= combined.byteLength) {
@@ -674,13 +683,29 @@ async function inspectImageSegment(body) {
     }
   }
 
-  if (!overrideContentType && combined.byteLength >= 8) {
+  const isRiffWebp = isRiffWebpBytes(combined);
+  let isMp4Box = false;
+  let isMpegTs = false;
+
+  if (!overrideContentType && !isRiffWebp && combined.byteLength >= 8) {
     const box = String.fromCharCode(combined[4], combined[5], combined[6], combined[7]);
     if (['ftyp', 'styp', 'moov', 'moof', 'sidx', 'emsg', 'free', 'mdat'].includes(box)) {
       overrideContentType = 'video/mp4';
+      isMp4Box = true;
     } else if (combined[0] === 0x47 && (combined.byteLength < 189 || combined[188] === 0x47)) {
       overrideContentType = 'video/mp2t';
+      isMpegTs = true;
     }
+  }
+
+  if (
+    isRiffWebp ||
+    (ct.includes('image/webp') && !isMpegTs && !isMp4Box && !overrideContentType) ||
+    (isPng && ended && !overrideContentType && combined.byteLength <= 1024)
+  ) {
+    await reader.cancel().catch(() => {});
+    try { reader.releaseLock(); } catch {}
+    return { stream: null, overrideContentType: null, exactContentLength: null, payloadStart: 0, isDecoy: true };
   }
 
   const firstSlice =
@@ -726,7 +751,7 @@ async function inspectImageSegment(body) {
     },
   });
 
-  return { stream, overrideContentType, exactContentLength: exactTsLength };
+  return { stream, overrideContentType, exactContentLength: exactTsLength, payloadStart, isDecoy: false };
 }
 
 function createPrefixedStream(firstChunks, reader, streamEnded = false) {
@@ -950,110 +975,54 @@ export default {
       }
     }
 
-    if (!looksLikePlaylist && !isApiRelay && !cleanHeaders['Accept-Encoding'] && !cleanHeaders['accept-encoding']) {
-      cleanHeaders['Accept-Encoding'] = 'identity';
+    if (!looksLikePlaylist && !isApiRelay) {
+      if (!cleanHeaders['Accept-Encoding'] && !cleanHeaders['accept-encoding']) {
+        cleanHeaders['Accept-Encoding'] = 'identity';
+      }
+      if (!cleanHeaders['Accept'] && !cleanHeaders['accept']) {
+        cleanHeaders['Accept'] = 'video/mp2t, video/*, image/png, image/jpeg, application/octet-stream;q=0.9, */*;q=0.5';
+      }
     }
 
     const reqBody = request.method === 'POST' ? await request.arrayBuffer() : undefined;
+    const maxAttempts = request.method === 'GET' && !isApiRelay && !looksLikePlaylist && !preferXorA5 ? 2 : 1;
+    let decoyBlocked = false;
 
-    const upstream = await fetch(targetUrl, {
-      method: request.method,
-      headers: cleanHeaders,
-      ...(reqBody !== undefined ? { body: reqBody } : {}),
-      redirect: 'follow',
-      cf: looksLikePlaylist || isApiRelay ? undefined : { cacheTtl: 3600, cacheEverything: true },
-    });
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      const attemptHeaders =
+        attempt === 0
+          ? cleanHeaders
+          : { ...cleanHeaders, 'Cache-Control': 'no-cache', Pragma: 'no-cache' };
 
-    if (upstream.status >= 400 && upstream.status !== 206) {
-      return new Response(`Upstream error: ${upstream.status}`, {
-        status: upstream.status,
-        headers: corsHeaders(lock.allowedOrigin),
+      const upstream = await fetch(targetUrl, {
+        method: request.method,
+        headers: attemptHeaders,
+        ...(reqBody !== undefined ? { body: reqBody } : {}),
+        redirect: 'follow',
+        cf: looksLikePlaylist || isApiRelay ? undefined : { cacheTtl: 0 },
       });
-    }
 
-    if (request.method === 'HEAD') {
-      const outHeaders = corsHeaders(lock.allowedOrigin);
-      for (const h of ['content-type', 'content-length', 'content-range', 'accept-ranges']) {
-        const val = upstream.headers.get(h);
-        if (val) outHeaders[h] = val;
+      if (upstream.status >= 400 && upstream.status !== 206) {
+        return new Response(`Upstream error: ${upstream.status}`, {
+          status: upstream.status,
+          headers: corsHeaders(lock.allowedOrigin),
+        });
       }
-      return new Response(null, { status: upstream.status, headers: outHeaders });
-    }
 
-    const ct = (upstream.headers.get('content-type') || '').toLowerCase();
-    const isM3u8 = request.method !== 'POST' && (ct.includes('mpegurl') || /\.m3u8(\?|$)/i.test(targetUrl));
-
-    if (isM3u8 && upstream.body) {
-      const text = await upstream.text();
-      if (isCacheablePlaylist(text) && text.length <= MAX_PLAYLIST_BYTES) {
-        setBounded(
-          rawPlaylistCache,
-          playlistCacheKey,
-          { text, expiresAt: Date.now() + PLAYLIST_CACHE_TTL_MS },
-          64
-        );
+      if (request.method === 'HEAD') {
+        const outHeaders = corsHeaders(lock.allowedOrigin);
+        for (const h of ['content-type', 'content-length', 'content-range', 'accept-ranges']) {
+          const val = upstream.headers.get(h);
+          if (val) outHeaders[h] = val;
+        }
+        return new Response(null, { status: upstream.status, headers: outHeaders });
       }
-      const { rewritten, prefetchChildUrls } = await rewritePlaylist(
-        ctx,
-        text,
-        targetUrl,
-        workerBase,
-        forwardHeaders,
-        hParam || '',
-        stParam
-      );
-      scheduleChildPrefetch(prefetchChildUrls);
-      return new Response(rewritten, {
-        status: 200,
-        headers: corsHeaders(lock.allowedOrigin, false, {
-          'Content-Type': 'application/vnd.apple.mpegurl',
-          'Cache-Control': 'no-cache, no-store, must-revalidate',
-        }),
-      });
-    }
 
-    if (
-      request.method !== 'POST' &&
-      (ct.includes('text/plain') || ct.includes('javascript') || targetUrl.includes('playlist')) &&
-      upstream.body
-    ) {
-      const reader = upstream.body.getReader();
-      const headChunks = [];
-      let total = 0;
-      let ended = false;
-      while (total < 16) {
-        const next = await reader.read();
-        if (next.done) {
-          ended = true;
-          break;
-        }
-        if (next.value && next.value.byteLength > 0) {
-          headChunks.push(next.value);
-          total += next.value.byteLength;
-        }
-      }
-      const headSample = concatBytes(headChunks, total);
-      const head = dec.decode(headSample.subarray(0, 64)).trimStart();
-      if (head.startsWith('#EXTM3U')) {
-        if (!ended) {
-          while (true) {
-            const next = await reader.read();
-            if (next.done) break;
-            if (next.value && next.value.byteLength > 0) {
-              total += next.value.byteLength;
-              if (total > MAX_PLAYLIST_BYTES) {
-                await reader.cancel().catch(() => {});
-                return new Response('Playlist too large', {
-                  status: 413,
-                  headers: corsHeaders(lock.allowedOrigin),
-                });
-              }
-              headChunks.push(next.value);
-            }
-          }
-        }
-        reader.releaseLock();
-        const text = dec.decode(concatBytes(headChunks, total));
+      const ct = (upstream.headers.get('content-type') || '').toLowerCase();
+      const isM3u8 = request.method !== 'POST' && (ct.includes('mpegurl') || /\.m3u8(\?|$)/i.test(targetUrl));
+
+      if (isM3u8 && upstream.body) {
+        const text = await upstream.text();
         if (isCacheablePlaylist(text) && text.length <= MAX_PLAYLIST_BYTES) {
           setBounded(
             rawPlaylistCache,
@@ -1081,63 +1050,167 @@ export default {
         });
       }
 
-      const passthroughHeaders = corsHeaders(lock.allowedOrigin, false, {
-        'Content-Type': upstream.headers.get('content-type') || 'application/octet-stream',
-        'Cache-Control': upstream.headers.get('cache-control') || 'private, max-age=3600',
-      });
-      for (const h of ['content-length', 'content-range', 'accept-ranges']) {
-        const val = upstream.headers.get(h);
-        if (val) passthroughHeaders[h] = val;
-      }
-      return new Response(createPrefixedStream(headChunks, reader, ended), {
-        status: upstream.status,
-        headers: passthroughHeaders,
-      });
-    }
+      if (
+        request.method !== 'POST' &&
+        (ct.includes('text/plain') || ct.includes('javascript') || targetUrl.includes('playlist')) &&
+        upstream.body
+      ) {
+        const reader = upstream.body.getReader();
+        const headChunks = [];
+        let total = 0;
+        let ended = false;
+        while (total < 16) {
+          const next = await reader.read();
+          if (next.done) {
+            ended = true;
+            break;
+          }
+          if (next.value && next.value.byteLength > 0) {
+            headChunks.push(next.value);
+            total += next.value.byteLength;
+          }
+        }
+        const headSample = concatBytes(headChunks, total);
+        const head = dec.decode(headSample.subarray(0, 64)).trimStart();
+        if (head.startsWith('#EXTM3U')) {
+          if (!ended) {
+            while (true) {
+              const next = await reader.read();
+              if (next.done) break;
+              if (next.value && next.value.byteLength > 0) {
+                total += next.value.byteLength;
+                if (total > MAX_PLAYLIST_BYTES) {
+                  await reader.cancel().catch(() => {});
+                  return new Response('Playlist too large', {
+                    status: 413,
+                    headers: corsHeaders(lock.allowedOrigin),
+                  });
+                }
+                headChunks.push(next.value);
+              }
+            }
+          }
+          reader.releaseLock();
+          const text = dec.decode(concatBytes(headChunks, total));
+          if (isCacheablePlaylist(text) && text.length <= MAX_PLAYLIST_BYTES) {
+            setBounded(
+              rawPlaylistCache,
+              playlistCacheKey,
+              { text, expiresAt: Date.now() + PLAYLIST_CACHE_TTL_MS },
+              64
+            );
+          }
+          const { rewritten, prefetchChildUrls } = await rewritePlaylist(
+            ctx,
+            text,
+            targetUrl,
+            workerBase,
+            forwardHeaders,
+            hParam || '',
+            stParam
+          );
+          scheduleChildPrefetch(prefetchChildUrls);
+          return new Response(rewritten, {
+            status: 200,
+            headers: corsHeaders(lock.allowedOrigin, false, {
+              'Content-Type': 'application/vnd.apple.mpegurl',
+              'Cache-Control': 'no-cache, no-store, must-revalidate',
+            }),
+          });
+        }
 
-    if (preferXorA5 && upstream.body) {
-      const { stream, strippedBytes, isVtt } = await decodeXorA5Stream(upstream.body);
-      const outHeaders = corsHeaders(lock.allowedOrigin, false, {
-        'Content-Type': isVtt ? 'text/vtt; charset=utf-8' : 'application/octet-stream',
-        'Cache-Control': upstream.headers.get('cache-control') || 'private, max-age=3600',
-      });
-      const lenRaw = upstream.headers.get('content-length');
-      if (lenRaw && Number.isFinite(Number(lenRaw)) && Number(lenRaw) >= strippedBytes) {
-        outHeaders['Content-Length'] = String(Number(lenRaw) - strippedBytes);
-      }
-      return new Response(stream, { status: upstream.status, headers: outHeaders });
-    }
+        const isWebpHead =
+          isRiffWebpBytes(headSample) ||
+          (ct.includes('image/webp') && !(headSample[0] === 0x47 && (headSample.byteLength < 189 || headSample[188] === 0x47)));
+        if (isWebpHead) {
+          await reader.cancel().catch(() => {});
+          try { reader.releaseLock(); } catch {}
+          decoyBlocked = true;
+          continue;
+        }
 
-    if (!preferXorA5 && upstream.body && (ct.includes('image/png') || ct.includes('image/jpeg'))) {
-      const { stream, overrideContentType, exactContentLength } = await inspectImageSegment(upstream.body);
-      if (overrideContentType) {
-        const outHeaders = corsHeaders(lock.allowedOrigin, false, {
-          'Content-Type': overrideContentType,
+        const passthroughHeaders = corsHeaders(lock.allowedOrigin, false, {
+          'Content-Type': upstream.headers.get('content-type') || 'application/octet-stream',
           'Cache-Control': upstream.headers.get('cache-control') || 'private, max-age=3600',
         });
-        if (exactContentLength !== null) outHeaders['Content-Length'] = String(exactContentLength);
+        for (const h of ['content-length', 'content-range', 'accept-ranges']) {
+          const val = upstream.headers.get(h);
+          if (val) passthroughHeaders[h] = val;
+        }
+        return new Response(createPrefixedStream(headChunks, reader, ended), {
+          status: upstream.status,
+          headers: passthroughHeaders,
+        });
+      }
+
+      if (preferXorA5 && upstream.body) {
+        const { stream, strippedBytes, isVtt } = await decodeXorA5Stream(upstream.body);
+        const outHeaders = corsHeaders(lock.allowedOrigin, false, {
+          'Content-Type': isVtt ? 'text/vtt; charset=utf-8' : 'application/octet-stream',
+          'Cache-Control': upstream.headers.get('cache-control') || 'private, max-age=3600',
+        });
+        const lenRaw = upstream.headers.get('content-length');
+        if (lenRaw && Number.isFinite(Number(lenRaw)) && Number(lenRaw) >= strippedBytes) {
+          outHeaders['Content-Length'] = String(Number(lenRaw) - strippedBytes);
+        }
         return new Response(stream, { status: upstream.status, headers: outHeaders });
       }
-      return new Response(stream, {
-        status: upstream.status,
-        headers: corsHeaders(lock.allowedOrigin, false, {
-          'Content-Type': ct || 'application/octet-stream',
+
+      const shouldInspectMedia =
+        !preferXorA5 &&
+        !isApiRelay &&
+        upstream.body &&
+        (ct.includes('image/png') ||
+          ct.includes('image/jpeg') ||
+          ct.includes('image/webp') ||
+          ct.includes('image/gif') ||
+          ct.includes('audio/ogg') ||
+          ct.includes('video/') ||
+          ct.includes('application/octet-stream') ||
+          ct === '');
+
+      if (shouldInspectMedia) {
+        const { stream, overrideContentType, exactContentLength, payloadStart, isDecoy } =
+          await inspectImageSegment(upstream.body, ct);
+        if (isDecoy) {
+          decoyBlocked = true;
+          continue;
+        }
+        const outHeaders = corsHeaders(lock.allowedOrigin, false, {
+          'Content-Type': overrideContentType || ct || 'application/octet-stream',
           'Cache-Control': upstream.headers.get('cache-control') || 'private, max-age=3600',
-        }),
+        });
+        if (exactContentLength !== null) {
+          outHeaders['Content-Length'] = String(exactContentLength);
+        } else if (payloadStart === 0) {
+          for (const h of ['content-length', 'content-range', 'accept-ranges']) {
+            const val = upstream.headers.get(h);
+            if (val) outHeaders[h] = val;
+          }
+        }
+        return new Response(stream, { status: upstream.status, headers: outHeaders });
+      }
+
+      const outHeaders = corsHeaders(lock.allowedOrigin, false, {
+        'Cache-Control':
+          isApiRelay || ct.includes('application/json')
+            ? 'no-store'
+            : upstream.headers.get('cache-control') || 'private, max-age=3600',
       });
+      for (const h of ['content-type', 'content-length', 'content-range', 'accept-ranges']) {
+        const val = upstream.headers.get(h);
+        if (val) outHeaders[h] = val;
+      }
+
+      return new Response(upstream.body, { status: upstream.status, headers: outHeaders });
     }
 
-    const outHeaders = corsHeaders(lock.allowedOrigin, false, {
-      'Cache-Control':
-        isApiRelay || ct.includes('application/json')
-          ? 'no-store'
-          : upstream.headers.get('cache-control') || 'private, max-age=3600',
+    return new Response(decoyBlocked ? 'Upstream decoy blocked' : 'Bad Gateway', {
+      status: 502,
+      headers: corsHeaders(lock.allowedOrigin, false, {
+        'Cache-Control': 'no-store',
+        'X-Zxc-Decoy-Blocked': '1',
+      }),
     });
-    for (const h of ['content-type', 'content-length', 'content-range', 'accept-ranges']) {
-      const val = upstream.headers.get(h);
-      if (val) outHeaders[h] = val;
-    }
-
-    return new Response(upstream.body, { status: upstream.status, headers: outHeaders });
   },
 };
