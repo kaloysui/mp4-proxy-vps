@@ -521,6 +521,19 @@ function isRiffWebpBytes(buf) {
   );
 }
 
+function isMp4BoxBytes(buf) {
+  if (buf.byteLength < 8) return false;
+  const box = String.fromCharCode(buf[4], buf[5], buf[6], buf[7]);
+  return [
+    'ftyp', 'styp', 'moov', 'moof', 'sidx', 'emsg',
+    'free', 'mdat', 'prft', 'uuid', 'trak',
+  ].includes(box);
+}
+
+function isMpegTsBytes(buf) {
+  return buf.byteLength >= 1 && buf[0] === 0x47 && (buf.byteLength < 189 || buf[188] === 0x47);
+}
+
 function xorInPlace(chunk) {
   for (let i = 0; i < chunk.byteLength; i++) chunk[i] ^= 0xa5;
   return chunk;
@@ -602,14 +615,14 @@ async function decodeXorA5Stream(body) {
         sentFirst = true;
         if (firstPayload.byteLength > 0) controller.enqueue(firstPayload);
         if (ended) {
-          reader.releaseLock();
+          try { reader.releaseLock(); } catch {}
           controller.close();
         }
         return;
       }
       const { done, value } = await reader.read();
       if (done) {
-        reader.releaseLock();
+        try { reader.releaseLock(); } catch {}
         controller.close();
         return;
       }
@@ -617,55 +630,66 @@ async function decodeXorA5Stream(body) {
     },
     async cancel() {
       try { await reader.cancel(); } catch {}
+      try { reader.releaseLock(); } catch {}
     },
   });
 
   return { stream, strippedBytes, isVtt };
 }
 
-async function inspectImageSegment(body, ct = '') {
-  const reader = body.getReader();
+async function peekBodyBytes(reader, defaultMin = 192, pngMin = 512) {
   const chunks = [];
   let total = 0;
   let ended = false;
 
   const first = await reader.read();
   if (first.done || !first.value) {
-    ended = true;
-  } else {
-    chunks.push(first.value);
-    total += first.value.byteLength;
-    const isPngStart =
-      first.value.byteLength >= 4 &&
-      first.value[0] === 0x89 && first.value[1] === 0x50 && first.value[2] === 0x4e && first.value[3] === 0x47;
-    const minPeek = isPngStart ? 512 : 192;
-    if (total < minPeek) {
-      while (total < minPeek) {
-        const next = await reader.read();
-        if (next.done) { ended = true; break; }
-        if (!next.value || next.value.byteLength === 0) continue;
-        chunks.push(next.value);
-        total += next.value.byteLength;
-      }
+    return { chunks, total, ended: true };
+  }
+  chunks.push(first.value);
+  total += first.value.byteLength;
+
+  const isPngStart =
+    first.value.byteLength >= 4 &&
+    first.value[0] === 0x89 && first.value[1] === 0x50 &&
+    first.value[2] === 0x4e && first.value[3] === 0x47;
+  const minPeek = isPngStart ? pngMin : defaultMin;
+
+  while (total < minPeek) {
+    const next = await reader.read();
+    if (next.done) {
+      ended = true;
+      break;
     }
+    if (!next.value || next.value.byteLength === 0) continue;
+    chunks.push(next.value);
+    total += next.value.byteLength;
   }
 
-  const combined = concatBytes(chunks, total);
+  return { chunks, total, ended };
+}
+
+function parsePngPayload(combined) {
   let payloadStart = 0;
   let exactTsLength = null;
   let overrideContentType = null;
 
   const isPng =
     combined.byteLength >= 8 &&
-    combined[0] === 0x89 && combined[1] === 0x50 && combined[2] === 0x4e && combined[3] === 0x47;
+    combined[0] === 0x89 && combined[1] === 0x50 &&
+    combined[2] === 0x4e && combined[3] === 0x47;
 
   if (isPng) {
     const view = new DataView(combined.buffer, combined.byteOffset, combined.byteLength);
     let pos = 8;
     while (pos + 12 <= combined.byteLength) {
       const len = view.getUint32(pos, false);
-      const isTsDa = combined[pos + 4] === 0x74 && combined[pos + 5] === 0x73 && combined[pos + 6] === 0x44 && combined[pos + 7] === 0x61;
-      const isIend = combined[pos + 4] === 0x49 && combined[pos + 5] === 0x45 && combined[pos + 6] === 0x4e && combined[pos + 7] === 0x44;
+      const isTsDa =
+        combined[pos + 4] === 0x74 && combined[pos + 5] === 0x73 &&
+        combined[pos + 6] === 0x44 && combined[pos + 7] === 0x61;
+      const isIend =
+        combined[pos + 4] === 0x49 && combined[pos + 5] === 0x45 &&
+        combined[pos + 6] === 0x4e && combined[pos + 7] === 0x44;
       if (isTsDa && len > 0) {
         payloadStart = pos + 8;
         exactTsLength = len;
@@ -683,31 +707,10 @@ async function inspectImageSegment(body, ct = '') {
     }
   }
 
-  const isRiffWebp = isRiffWebpBytes(combined);
-  let isMp4Box = false;
-  let isMpegTs = false;
+  return { isPng, payloadStart, exactTsLength, overrideContentType };
+}
 
-  if (!overrideContentType && !isRiffWebp && combined.byteLength >= 8) {
-    const box = String.fromCharCode(combined[4], combined[5], combined[6], combined[7]);
-    if (['ftyp', 'styp', 'moov', 'moof', 'sidx', 'emsg', 'free', 'mdat'].includes(box)) {
-      overrideContentType = 'video/mp4';
-      isMp4Box = true;
-    } else if (combined[0] === 0x47 && (combined.byteLength < 189 || combined[188] === 0x47)) {
-      overrideContentType = 'video/mp2t';
-      isMpegTs = true;
-    }
-  }
-
-  if (
-    isRiffWebp ||
-    (ct.includes('image/webp') && !isMpegTs && !isMp4Box && !overrideContentType) ||
-    (isPng && ended && !overrideContentType && combined.byteLength <= 1024)
-  ) {
-    await reader.cancel().catch(() => {});
-    try { reader.releaseLock(); } catch {}
-    return { stream: null, overrideContentType: null, exactContentLength: null, payloadStart: 0, isDecoy: true };
-  }
-
+function createTrimmedStream(combined, reader, ended, payloadStart, exactTsLength) {
   const firstSlice =
     exactTsLength !== null
       ? combined.subarray(payloadStart, Math.min(combined.byteLength, payloadStart + exactTsLength))
@@ -715,20 +718,24 @@ async function inspectImageSegment(body, ct = '') {
   let remaining = exactTsLength !== null ? Math.max(0, exactTsLength - firstSlice.byteLength) : Infinity;
   let sentFirst = false;
 
-  const stream = new ReadableStream({
+  return new ReadableStream({
     async pull(controller) {
       if (!sentFirst) {
         sentFirst = true;
         if (firstSlice.byteLength > 0) controller.enqueue(firstSlice);
         if (ended || remaining === 0) {
           if (remaining === 0 && !ended) await reader.cancel().catch(() => {});
-          reader.releaseLock();
+          try { reader.releaseLock(); } catch {}
           controller.close();
         }
         return;
       }
       const { done, value } = await reader.read();
-      if (done) { reader.releaseLock(); controller.close(); return; }
+      if (done) {
+        try { reader.releaseLock(); } catch {}
+        controller.close();
+        return;
+      }
       if (value && value.byteLength > 0) {
         if (Number.isFinite(remaining)) {
           const take = Math.min(value.byteLength, remaining);
@@ -738,7 +745,7 @@ async function inspectImageSegment(body, ct = '') {
           }
           if (remaining <= 0) {
             await reader.cancel().catch(() => {});
-            reader.releaseLock();
+            try { reader.releaseLock(); } catch {}
             controller.close();
           }
         } else {
@@ -748,10 +755,9 @@ async function inspectImageSegment(body, ct = '') {
     },
     async cancel() {
       try { await reader.cancel(); } catch {}
+      try { reader.releaseLock(); } catch {}
     },
   });
-
-  return { stream, overrideContentType, exactContentLength: exactTsLength, payloadStart, isDecoy: false };
 }
 
 function createPrefixedStream(firstChunks, reader, streamEnded = false) {
@@ -764,14 +770,14 @@ function createPrefixedStream(firstChunks, reader, streamEnded = false) {
           if (chunk && chunk.byteLength > 0) controller.enqueue(chunk);
         }
         if (streamEnded) {
-          reader.releaseLock();
+          try { reader.releaseLock(); } catch {}
           controller.close();
         }
         return;
       }
       const { done, value } = await reader.read();
       if (done) {
-        reader.releaseLock();
+        try { reader.releaseLock(); } catch {}
         controller.close();
         return;
       }
@@ -779,6 +785,7 @@ function createPrefixedStream(firstChunks, reader, streamEnded = false) {
     },
     async cancel() {
       try { await reader.cancel(); } catch {}
+      try { reader.releaseLock(); } catch {}
     },
   });
 }
@@ -943,6 +950,7 @@ export default {
       }
     }
 
+    const isRangeUrl = targetUrl.includes('/range/');
     const looksLikePlaylist =
       /\.m3u8(\?|$)/i.test(targetUrl) ||
       /\/playlist(?:\.(?:m3u8|txt|jpg|jpeg|png|webp))?(\?|$)/i.test(targetUrl);
@@ -952,7 +960,7 @@ export default {
       targetUrl.includes('/servers/');
 
     const playlistCacheKey = `${targetUrl}|${hParam || ''}`;
-    if (request.method === 'GET' && !range && looksLikePlaylist) {
+    if (request.method === 'GET' && !range && (looksLikePlaylist || isRangeUrl)) {
       const cachedPlaylist = rawPlaylistCache.get(playlistCacheKey);
       if (cachedPlaylist && cachedPlaylist.expiresAt > Date.now()) {
         const { rewritten, prefetchChildUrls } = await rewritePlaylist(
@@ -980,12 +988,14 @@ export default {
         cleanHeaders['Accept-Encoding'] = 'identity';
       }
       if (!cleanHeaders['Accept'] && !cleanHeaders['accept']) {
-        cleanHeaders['Accept'] = 'video/mp2t, video/*, image/png, image/jpeg, application/octet-stream;q=0.9, */*;q=0.5';
+        cleanHeaders['Accept'] =
+          'video/mp2t, video/*, image/png, image/jpeg, application/octet-stream;q=0.9, */*;q=0.5';
       }
     }
 
     const reqBody = request.method === 'POST' ? await request.arrayBuffer() : undefined;
-    const maxAttempts = request.method === 'GET' && !isApiRelay && !looksLikePlaylist && !preferXorA5 ? 2 : 1;
+    const maxAttempts =
+      request.method === 'GET' && !isApiRelay && !looksLikePlaylist && !preferXorA5 ? 2 : 1;
     let decoyBlocked = false;
 
     for (let attempt = 0; attempt < maxAttempts; attempt++) {
@@ -999,7 +1009,7 @@ export default {
         headers: attemptHeaders,
         ...(reqBody !== undefined ? { body: reqBody } : {}),
         redirect: 'follow',
-        cf: looksLikePlaylist || isApiRelay ? undefined : { cacheTtl: 0 },
+        cf: looksLikePlaylist || isApiRelay || isRangeUrl ? undefined : { cacheTtl: 0 },
       });
 
       if (upstream.status >= 400 && upstream.status !== 206) {
@@ -1019,10 +1029,15 @@ export default {
       }
 
       const ct = (upstream.headers.get('content-type') || '').toLowerCase();
-      const isM3u8 = request.method !== 'POST' && (ct.includes('mpegurl') || /\.m3u8(\?|$)/i.test(targetUrl));
+      const isM3u8 =
+        request.method !== 'POST' && (ct.includes('mpegurl') || /\.m3u8(\?|$)/i.test(targetUrl));
 
       if (isM3u8 && upstream.body) {
         const text = await upstream.text();
+        if (!text.trimStart().startsWith('#EXTM3U')) {
+          decoyBlocked = true;
+          continue;
+        }
         if (isCacheablePlaylist(text) && text.length <= MAX_PLAYLIST_BYTES) {
           setBounded(
             rawPlaylistCache,
@@ -1050,29 +1065,50 @@ export default {
         });
       }
 
-      if (
-        request.method !== 'POST' &&
-        (ct.includes('text/plain') || ct.includes('javascript') || targetUrl.includes('playlist')) &&
-        upstream.body
-      ) {
-        const reader = upstream.body.getReader();
-        const headChunks = [];
-        let total = 0;
-        let ended = false;
-        while (total < 16) {
-          const next = await reader.read();
-          if (next.done) {
-            ended = true;
-            break;
-          }
-          if (next.value && next.value.byteLength > 0) {
-            headChunks.push(next.value);
-            total += next.value.byteLength;
-          }
+      if (preferXorA5 && upstream.body) {
+        const { stream, strippedBytes, isVtt } = await decodeXorA5Stream(upstream.body);
+        const outHeaders = corsHeaders(lock.allowedOrigin, false, {
+          'Content-Type': isVtt ? 'text/vtt; charset=utf-8' : 'application/octet-stream',
+          'Cache-Control': upstream.headers.get('cache-control') || 'private, max-age=3600',
+        });
+        const lenRaw = upstream.headers.get('content-length');
+        if (lenRaw && Number.isFinite(Number(lenRaw)) && Number(lenRaw) >= strippedBytes) {
+          outHeaders['Content-Length'] = String(Number(lenRaw) - strippedBytes);
         }
-        const headSample = concatBytes(headChunks, total);
-        const head = dec.decode(headSample.subarray(0, 64)).trimStart();
-        if (head.startsWith('#EXTM3U')) {
+        return new Response(stream, { status: upstream.status, headers: outHeaders });
+      }
+
+      const shouldPeek =
+        request.method !== 'POST' &&
+        !isApiRelay &&
+        upstream.body &&
+        (isRangeUrl ||
+          targetUrl.includes('playlist') ||
+          ct.includes('text/plain') ||
+          ct.includes('text/html') ||
+          ct.includes('text/css') ||
+          ct.includes('javascript') ||
+          ct.includes('image/png') ||
+          ct.includes('image/jpeg') ||
+          ct.includes('image/webp') ||
+          ct.includes('image/gif') ||
+          ct.includes('audio/ogg') ||
+          ct.includes('font/') ||
+          ct.includes('woff') ||
+          ct.includes('video/') ||
+          ct.includes('application/octet-stream') ||
+          ct === '');
+
+      if (shouldPeek) {
+        const reader = upstream.body.getReader();
+        const { chunks, total: initialTotal, ended } = await peekBodyBytes(reader, 192, 512);
+        const combined = concatBytes(chunks, initialTotal);
+        const headText = dec.decode(combined.subarray(0, 64)).trimStart();
+        const headLower = headText.toLowerCase();
+
+        // 1. Disguised HLS playlist (including MABI /range/ text/html, text/css, image/png, image/jpeg, js)
+        if (!ct.includes('video/') && headText.startsWith('#EXTM3U')) {
+          let total = initialTotal;
           if (!ended) {
             while (true) {
               const next = await reader.read();
@@ -1081,17 +1117,18 @@ export default {
                 total += next.value.byteLength;
                 if (total > MAX_PLAYLIST_BYTES) {
                   await reader.cancel().catch(() => {});
+                  try { reader.releaseLock(); } catch {}
                   return new Response('Playlist too large', {
                     status: 413,
                     headers: corsHeaders(lock.allowedOrigin),
                   });
                 }
-                headChunks.push(next.value);
+                chunks.push(next.value);
               }
             }
           }
-          reader.releaseLock();
-          const text = dec.decode(concatBytes(headChunks, total));
+          try { reader.releaseLock(); } catch {}
+          const text = dec.decode(concatBytes(chunks, total));
           if (isCacheablePlaylist(text) && text.length <= MAX_PLAYLIST_BYTES) {
             setBounded(
               rawPlaylistCache,
@@ -1119,76 +1156,77 @@ export default {
           });
         }
 
-        const isWebpHead =
-          isRiffWebpBytes(headSample) ||
-          (ct.includes('image/webp') && !(headSample[0] === 0x47 && (headSample.byteLength < 189 || headSample[188] === 0x47)));
-        if (isWebpHead) {
+        // 2. Disguised WebVTT subtitles (e.g. MABI /range/*.css or *.html)
+        if (!ct.includes('video/') && headText.startsWith('WEBVTT')) {
+          const outHeaders = corsHeaders(lock.allowedOrigin, false, {
+            'Content-Type': 'text/vtt; charset=utf-8',
+            'Cache-Control': upstream.headers.get('cache-control') || 'private, max-age=3600',
+          });
+          for (const h of ['content-length', 'content-range', 'accept-ranges']) {
+            const val = upstream.headers.get(h);
+            if (val) outHeaders[h] = val;
+          }
+          return new Response(createPrefixedStream(chunks, reader, ended), {
+            status: upstream.status,
+            headers: outHeaders,
+          });
+        }
+
+        // 3. PNG wrapper stripping + MP4 / MPEG-TS magic detection + Decoy blocking
+        const { isPng, payloadStart, exactTsLength, overrideContentType: pngOverrideCt } =
+          parsePngPayload(combined);
+        let overrideContentType = pngOverrideCt;
+        const isRiffWebp = isRiffWebpBytes(combined);
+
+        if (!overrideContentType && !isRiffWebp) {
+          if (isMp4BoxBytes(combined)) {
+            overrideContentType = 'video/mp4';
+          } else if (isMpegTsBytes(combined)) {
+            overrideContentType = 'video/mp2t';
+          }
+        }
+
+        const isHtmlError =
+          !overrideContentType &&
+          (headLower.startsWith('<!doctype') || headLower.startsWith('<html')) &&
+          (isRangeUrl || ct.includes('image/') || ct.includes('video/'));
+
+        const isDecoy =
+          isRiffWebp ||
+          isHtmlError ||
+          (ct.includes('image/webp') && !overrideContentType) ||
+          (isPng && ended && !overrideContentType && combined.byteLength <= 1024);
+
+        if (isDecoy) {
           await reader.cancel().catch(() => {});
           try { reader.releaseLock(); } catch {}
           decoyBlocked = true;
           continue;
         }
 
-        const passthroughHeaders = corsHeaders(lock.allowedOrigin, false, {
-          'Content-Type': upstream.headers.get('content-type') || 'application/octet-stream',
-          'Cache-Control': upstream.headers.get('cache-control') || 'private, max-age=3600',
-        });
-        for (const h of ['content-length', 'content-range', 'accept-ranges']) {
-          const val = upstream.headers.get(h);
-          if (val) passthroughHeaders[h] = val;
-        }
-        return new Response(createPrefixedStream(headChunks, reader, ended), {
-          status: upstream.status,
-          headers: passthroughHeaders,
-        });
-      }
-
-      if (preferXorA5 && upstream.body) {
-        const { stream, strippedBytes, isVtt } = await decodeXorA5Stream(upstream.body);
-        const outHeaders = corsHeaders(lock.allowedOrigin, false, {
-          'Content-Type': isVtt ? 'text/vtt; charset=utf-8' : 'application/octet-stream',
-          'Cache-Control': upstream.headers.get('cache-control') || 'private, max-age=3600',
-        });
-        const lenRaw = upstream.headers.get('content-length');
-        if (lenRaw && Number.isFinite(Number(lenRaw)) && Number(lenRaw) >= strippedBytes) {
-          outHeaders['Content-Length'] = String(Number(lenRaw) - strippedBytes);
-        }
-        return new Response(stream, { status: upstream.status, headers: outHeaders });
-      }
-
-      const shouldInspectMedia =
-        !preferXorA5 &&
-        !isApiRelay &&
-        upstream.body &&
-        (ct.includes('image/png') ||
-          ct.includes('image/jpeg') ||
-          ct.includes('image/webp') ||
-          ct.includes('image/gif') ||
-          ct.includes('audio/ogg') ||
-          ct.includes('video/') ||
-          ct.includes('application/octet-stream') ||
-          ct === '');
-
-      if (shouldInspectMedia) {
-        const { stream, overrideContentType, exactContentLength, payloadStart, isDecoy } =
-          await inspectImageSegment(upstream.body, ct);
-        if (isDecoy) {
-          decoyBlocked = true;
-          continue;
-        }
         const outHeaders = corsHeaders(lock.allowedOrigin, false, {
           'Content-Type': overrideContentType || ct || 'application/octet-stream',
           'Cache-Control': upstream.headers.get('cache-control') || 'private, max-age=3600',
         });
-        if (exactContentLength !== null) {
-          outHeaders['Content-Length'] = String(exactContentLength);
-        } else if (payloadStart === 0) {
-          for (const h of ['content-length', 'content-range', 'accept-ranges']) {
-            const val = upstream.headers.get(h);
-            if (val) outHeaders[h] = val;
+
+        if (payloadStart > 0 || exactTsLength !== null) {
+          if (exactTsLength !== null) {
+            outHeaders['Content-Length'] = String(exactTsLength);
           }
+          return new Response(
+            createTrimmedStream(combined, reader, ended, payloadStart, exactTsLength),
+            { status: upstream.status, headers: outHeaders }
+          );
         }
-        return new Response(stream, { status: upstream.status, headers: outHeaders });
+
+        for (const h of ['content-length', 'content-range', 'accept-ranges']) {
+          const val = upstream.headers.get(h);
+          if (val) outHeaders[h] = val;
+        }
+        return new Response(createPrefixedStream(chunks, reader, ended), {
+          status: upstream.status,
+          headers: outHeaders,
+        });
       }
 
       const outHeaders = corsHeaders(lock.allowedOrigin, false, {
