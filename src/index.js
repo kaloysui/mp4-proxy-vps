@@ -51,9 +51,15 @@ function timingSafeEqualStr(a, b) {
   return diff === 0;
 }
 
+function isAppleCoreMediaUa(ua) {
+  return /^AppleCoreMedia\/[0-9A-Za-z._-]+\s*\((?:iPhone|iPad|iPod|Macintosh|Apple TV);/i.test(
+    (ua || '').trim()
+  );
+}
+
 async function getCryptoCtx(env) {
   const masterKey = (env.STREAM_SECRET || DEFAULT_MASTER_KEY).trim();
-  const guardOverride = (env.API_GUARD_SECRET || env.STREAM_SECRET || '').trim();
+  const guardOverride = (env.API_GUARD_SECRET || '').trim();
   const cacheId = `${masterKey}|${guardOverride}`;
   if (keyCache.has(cacheId)) return keyCache.get(cacheId);
 
@@ -78,7 +84,9 @@ async function getCryptoCtx(env) {
       false,
       ['sign']
     );
-    const derived = new Uint8Array(await crypto.subtle.sign('HMAC', mkHmacKey, enc.encode('zxc-api-guard-v1')));
+    const derived = new Uint8Array(
+      await crypto.subtle.sign('HMAC', mkHmacKey, enc.encode('zxc-api-guard-v1'))
+    );
     guardSecret = Array.from(derived, (b) => b.toString(16).padStart(2, '0')).join('');
   }
   const guardHmacKey = await crypto.subtle.importKey(
@@ -166,10 +174,11 @@ async function verifyGuardToken(ctx, token, ua) {
   const nowSec = Math.floor(Date.now() / 1000);
   if (!Number.isFinite(exp) || exp <= nowSec) return false;
 
+  const isCoreMedia = isAppleCoreMediaUa(ua);
   const expectedUaTag = await getUaTag(ua);
-  if (!timingSafeEqualStr(uaTag, expectedUaTag)) return false;
+  if (!timingSafeEqualStr(uaTag, expectedUaTag) && !isCoreMedia) return false;
 
-  const cacheKey = `${ctx.keyTag}|${trimmed}|${expectedUaTag}`;
+  const cacheKey = `${ctx.keyTag}|${trimmed}|${isCoreMedia ? 'cm' : expectedUaTag}`;
   const cachedExp = verifiedGuardCache.get(cacheKey);
   if (cachedExp && cachedExp > nowSec) {
     return true;
@@ -198,13 +207,24 @@ function stripPort(host) {
 function isAllowedHost(hostname, env) {
   const clean = stripPort(hostname);
   if (!clean) return false;
-  if (clean === '1embed.lol' || clean === 'www.1embed.lol' || clean.endsWith('.1embed.lol')) {
+  if (
+    clean === '1embed.lol' ||
+    clean === 'www.1embed.lol' ||
+    clean.endsWith('.1embed.lol') ||
+    clean === 'localhost' ||
+    clean === '127.0.0.1' ||
+    clean === '0.0.0.0' ||
+    clean.endsWith('.run.app') ||
+    clean.endsWith('.googleusercontent.com') ||
+    clean.endsWith('.aistudio.google.com') ||
+    clean.endsWith('.google.com')
+  ) {
     return true;
   }
   const extra = (env?.ALLOWED_HOSTS || '').trim();
   if (!extra) return false;
   for (const entry of extra.split(/[\s,]+/)) {
-    const h = stripPort(entry);
+    const h = stripPort(entry).replace(/^\*\.?/, '').replace(/^\.+/, '');
     if (!h) continue;
     if (clean === h || clean.endsWith(`.${h}`)) return true;
   }
@@ -221,7 +241,10 @@ function verifyOriginLock(request, env) {
   }
 
   const ua = (h.get('user-agent') || '').trim();
-  if (!ua || ua.length < 20 || !/^(Mozilla\/5\.0|Opera\/)/i.test(ua) || BOT_UA_RE.test(ua)) {
+  const allowUa =
+    isAppleCoreMediaUa(ua) ||
+    (ua.length >= 20 && /^(Mozilla\/5\.0|Opera\/)/i.test(ua));
+  if (!allowUa || BOT_UA_RE.test(ua)) {
     return { ok: false, allowedOrigin: null };
   }
 
@@ -238,9 +261,15 @@ function verifyOriginLock(request, env) {
     if (refererHeader) refererHost = new URL(refererHeader).hostname.toLowerCase();
   } catch {}
 
-  if (originHost && refererHost && originHost !== refererHost) {
+  if (
+    originHost &&
+    refererHost &&
+    originHost !== refererHost &&
+    !(isAllowedHost(originHost, env) && isAllowedHost(refererHost, env))
+  ) {
     return { ok: false, allowedOrigin: null };
   }
+
   const candidate = originHost || refererHost;
   if (!candidate || !isAllowedHost(candidate, env)) {
     return { ok: false, allowedOrigin: null };
@@ -802,6 +831,15 @@ function concatBytes(chunks, total) {
   return out;
 }
 
+function stripOriginHeader(headers) {
+  const out = {};
+  for (const [k, v] of Object.entries(headers)) {
+    if (k.toLowerCase() === 'origin') continue;
+    out[k] = v;
+  }
+  return out;
+}
+
 export default {
   async fetch(request, env, execCtx) {
     const reqUrl = new URL(request.url);
@@ -820,13 +858,17 @@ export default {
     }
 
     if (!lock.ok) {
-      return Response.json({ error: 'Forbidden', code: 'FORBIDDEN' }, { status: 403 });
+      return Response.json(
+        { error: 'Forbidden', code: 'FORBIDDEN' },
+        { status: 403, headers: corsHeaders(lock.allowedOrigin) }
+      );
     }
 
     const ctx = await getCryptoCtx(env);
     const sp = reqUrl.searchParams;
     const stParam = sp.get('st');
     const guardToken = request.headers.get('x-zxc-guard') || stParam;
+    const effectiveStParam = stParam || guardToken;
     const ua = request.headers.get('user-agent') || '';
 
     if (!(await verifyGuardToken(ctx, guardToken, ua))) {
@@ -856,7 +898,10 @@ export default {
       }
       targetUrl = await deobfuscateString(ctx, d);
       if (!targetUrl || !isSafeUpstreamUrl(targetUrl)) {
-        return Response.json({ error: 'Invalid target URL' }, { status: 400 });
+        return Response.json(
+          { error: 'Invalid target URL' },
+          { status: 400, headers: corsHeaders(lock.allowedOrigin) }
+        );
       }
       setBounded(verifiedTargetCache, targetCacheKey, targetUrl, 2000);
     }
@@ -937,7 +982,7 @@ export default {
           workerBase,
           forwardHeaders,
           hParam || '',
-          stParam
+          effectiveStParam
         );
         scheduleChildPrefetch(prefetchChildUrls);
         return new Response(request.method === 'HEAD' ? null : rewritten, {
@@ -970,7 +1015,7 @@ export default {
           workerBase,
           forwardHeaders,
           hParam || '',
-          stParam
+          effectiveStParam
         );
         scheduleChildPrefetch(prefetchChildUrls);
         return new Response(rewritten, {
@@ -994,15 +1039,17 @@ export default {
     }
 
     const reqBody = request.method === 'POST' ? await request.arrayBuffer() : undefined;
-    const maxAttempts =
-      request.method === 'GET' && !isApiRelay && !looksLikePlaylist && !preferXorA5 ? 2 : 1;
+    const maxAttempts = 2;
     let decoyBlocked = false;
+    let nextHeadersOverride = null;
 
     for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      const baseAttemptHeaders = nextHeadersOverride || cleanHeaders;
+      nextHeadersOverride = null;
       const attemptHeaders =
         attempt === 0
-          ? cleanHeaders
-          : { ...cleanHeaders, 'Cache-Control': 'no-cache', Pragma: 'no-cache' };
+          ? baseAttemptHeaders
+          : { ...baseAttemptHeaders, 'Cache-Control': 'no-cache', Pragma: 'no-cache' };
 
       const upstream = await fetch(targetUrl, {
         method: request.method,
@@ -1012,7 +1059,14 @@ export default {
         cf: looksLikePlaylist || isApiRelay || isRangeUrl ? undefined : { cacheTtl: 0 },
       });
 
+      if ((upstream.status === 403 || upstream.status === 401) && attempt + 1 < maxAttempts) {
+        await upstream.body?.cancel().catch(() => {});
+        nextHeadersOverride = stripOriginHeader(cleanHeaders);
+        continue;
+      }
+
       if (upstream.status >= 400 && upstream.status !== 206) {
+        await upstream.body?.cancel().catch(() => {});
         return new Response(`Upstream error: ${upstream.status}`, {
           status: upstream.status,
           headers: corsHeaders(lock.allowedOrigin),
@@ -1020,6 +1074,7 @@ export default {
       }
 
       if (request.method === 'HEAD') {
+        await upstream.body?.cancel().catch(() => {});
         const outHeaders = corsHeaders(lock.allowedOrigin);
         for (const h of ['content-type', 'content-length', 'content-range', 'accept-ranges']) {
           const val = upstream.headers.get(h);
@@ -1053,7 +1108,7 @@ export default {
           workerBase,
           forwardHeaders,
           hParam || '',
-          stParam
+          effectiveStParam
         );
         scheduleChildPrefetch(prefetchChildUrls);
         return new Response(rewritten, {
@@ -1106,7 +1161,6 @@ export default {
         const headText = dec.decode(combined.subarray(0, 64)).trimStart();
         const headLower = headText.toLowerCase();
 
-        // 1. Disguised HLS playlist (including MABI /range/ text/html, text/css, image/png, image/jpeg, js)
         if (!ct.includes('video/') && headText.startsWith('#EXTM3U')) {
           let total = initialTotal;
           if (!ended) {
@@ -1144,7 +1198,7 @@ export default {
             workerBase,
             forwardHeaders,
             hParam || '',
-            stParam
+            effectiveStParam
           );
           scheduleChildPrefetch(prefetchChildUrls);
           return new Response(rewritten, {
@@ -1156,7 +1210,6 @@ export default {
           });
         }
 
-        // 2. Disguised WebVTT subtitles (e.g. MABI /range/*.css or *.html)
         if (!ct.includes('video/') && headText.startsWith('WEBVTT')) {
           const outHeaders = corsHeaders(lock.allowedOrigin, false, {
             'Content-Type': 'text/vtt; charset=utf-8',
@@ -1172,7 +1225,6 @@ export default {
           });
         }
 
-        // 3. PNG wrapper stripping + MP4 / MPEG-TS magic detection + Decoy blocking
         const { isPng, payloadStart, exactTsLength, overrideContentType: pngOverrideCt } =
           parsePngPayload(combined);
         let overrideContentType = pngOverrideCt;
