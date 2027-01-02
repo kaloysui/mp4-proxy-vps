@@ -5,9 +5,14 @@ const DEFAULT_UA =
 const BOT_UA_RE =
   /\b(curl|wget|python-requests|python-urllib|urllib3|python\/|httpx|aiohttp|scrapy|go-http-client|libwww-perl|perl|ruby|php\/|java\/|okhttp|apache-httpclient|axios|node-fetch|undici|got\/|postmanruntime|insomnia|httpie|mechanize|phantomjs|slimerjs|headlesschrome|playwright|puppeteer|selenium|webdriver|cypress|jsdom|happydom|colly|reqwest|restsharp|cfscrape|cloudscraper|zenrows|scrapingbee|apify)\b/i;
 
+const HOSTING_ORG_RE =
+  /\b(alexhost|hetzner|ovh|digitalocean|linode|akamai|vultr|choopa|contabo|scaleway|frantech|buyvm|hostinger|aeza|stark|m247|datacamp|cdn77|leaseweb|serverius|quadranet|psychz|fdcservers|ddos-guard|pq hosting|thehosting|hostkey|ionos|aruba|cloudflare|amazon|aws|google cloud|microsoft|azure|oracle|alibaba|tencent)\b/i;
+
 const MAX_PLAYLIST_BYTES = 4 * 1024 * 1024;
 const PLAYLIST_CACHE_TTL_MS = 45_000;
 const REWRITE_BATCH_SIZE = 128;
+const MAX_VISITOR_LOGS = 250;
+const KV_SYNC_TTL_MS = 15_000;
 
 const enc = new TextEncoder();
 const dec = new TextDecoder();
@@ -19,6 +24,11 @@ const verifiedTargetCache = new Map();
 const decodedHeaderCache = new Map();
 const rawPlaylistCache = new Map();
 const inflightPlaylistCache = new Map();
+
+const visitorLogs = new Map();
+const dynamicBlockedIps = new Set();
+const dynamicBlockedAsns = new Set();
+let kvSyncedAt = 0;
 
 function setBounded(map, key, val, maxEntries) {
   if (map.size >= maxEntries) {
@@ -55,6 +65,285 @@ function isAppleCoreMediaUa(ua) {
   return /^AppleCoreMedia\/[0-9A-Za-z._-]+\s*\((?:iPhone|iPad|iPod|Macintosh|Apple TV);/i.test(
     (ua || '').trim()
   );
+}
+
+function parseCsvSet(raw, transform = (v) => v) {
+  const out = new Set();
+  if (!raw || typeof raw !== 'string') return out;
+  for (const part of raw.split(/[\s,]+/)) {
+    const clean = transform(part.trim());
+    if (clean) out.add(clean);
+  }
+  return out;
+}
+
+function getClientMeta(request) {
+  const cf = request.cf || {};
+  const ip =
+    (request.headers.get('cf-connecting-ip') ||
+      request.headers.get('x-real-ip') ||
+      (request.headers.get('x-forwarded-for') || '').split(',')[0] ||
+      'unknown').trim();
+  const asnNum = Number(cf.asn);
+  const asn = Number.isFinite(asnNum) && asnNum > 0 ? asnNum : null;
+  const asOrg = typeof cf.asOrganization === 'string' ? cf.asOrganization.trim() : '';
+  const country = typeof cf.country === 'string' ? cf.country.trim() : '';
+  const colo = typeof cf.colo === 'string' ? cf.colo.trim() : '';
+  return {
+    ip,
+    asn,
+    asOrg,
+    country,
+    colo,
+    isVpsLikely: HOSTING_ORG_RE.test(asOrg),
+  };
+}
+
+async function syncKvBlocklist(env) {
+  if (!env?.BLOCKLIST_KV) return;
+  const now = Date.now();
+  if (now - kvSyncedAt < KV_SYNC_TTL_MS) return;
+  kvSyncedAt = now;
+  try {
+    const [ipsRaw, asnsRaw] = await Promise.all([
+      env.BLOCKLIST_KV.get('blocked_ips', 'json'),
+      env.BLOCKLIST_KV.get('blocked_asns', 'json'),
+    ]);
+    if (Array.isArray(ipsRaw)) {
+      dynamicBlockedIps.clear();
+      for (const ip of ipsRaw) {
+        if (typeof ip === 'string' && ip.trim()) dynamicBlockedIps.add(ip.trim());
+      }
+    }
+    if (Array.isArray(asnsRaw)) {
+      dynamicBlockedAsns.clear();
+      for (const asn of asnsRaw) {
+        const n = Number(asn);
+        if (Number.isFinite(n) && n > 0) dynamicBlockedAsns.add(n);
+      }
+    }
+  } catch {}
+}
+
+async function saveKvBlocklist(env) {
+  if (!env?.BLOCKLIST_KV) return;
+  kvSyncedAt = Date.now();
+  try {
+    await Promise.all([
+      env.BLOCKLIST_KV.put('blocked_ips', JSON.stringify([...dynamicBlockedIps])),
+      env.BLOCKLIST_KV.put('blocked_asns', JSON.stringify([...dynamicBlockedAsns])),
+    ]);
+  } catch {}
+}
+
+function checkAccessBlocked(meta, env) {
+  const whitelist = parseCsvSet(env?.WHITELIST_IPS);
+  if (whitelist.has(meta.ip)) {
+    return { blocked: false, reason: 'whitelisted' };
+  }
+
+  const envBlockedIps = parseCsvSet(env?.BLOCKED_IPS);
+  if (envBlockedIps.has(meta.ip) || dynamicBlockedIps.has(meta.ip)) {
+    return { blocked: true, reason: 'ip-blocked' };
+  }
+
+  if (meta.asn !== null) {
+    const envBlockedAsns = parseCsvSet(env?.BLOCKED_ASNS, (v) => String(Number(v) || ''));
+    if (
+      envBlockedAsns.has(String(meta.asn)) ||
+      dynamicBlockedAsns.has(meta.asn)
+    ) {
+      return { blocked: true, reason: `asn-blocked:${meta.asn}` };
+    }
+  }
+
+  return { blocked: false, reason: 'ok' };
+}
+
+function recordTraffic(meta, request, status, reason = '') {
+  const key = meta.ip || 'unknown';
+  const existing = visitorLogs.get(key);
+  const nowIso = new Date().toISOString();
+  const origin = request.headers.get('origin') || '';
+  const referer = request.headers.get('referer') || '';
+  const ua = (request.headers.get('user-agent') || '').slice(0, 180);
+  const isBlockedStatus = status >= 400;
+
+  const updated = {
+    ip: meta.ip,
+    asn: meta.asn,
+    asOrg: meta.asOrg || 'Unknown',
+    country: meta.country || '??',
+    colo: meta.colo || '',
+    isVpsLikely: meta.isVpsLikely,
+    hits: (existing?.hits || 0) + 1,
+    blockedHits: (existing?.blockedHits || 0) + (isBlockedStatus ? 1 : 0),
+    lastStatus: status,
+    lastReason: reason || (isBlockedStatus ? `http-${status}` : 'ok'),
+    lastOrigin: origin,
+    lastReferer: referer.slice(0, 160),
+    lastUa: ua,
+    firstSeen: existing?.firstSeen || nowIso,
+    lastSeen: nowIso,
+  };
+
+  setBounded(visitorLogs, key, updated, MAX_VISITOR_LOGS);
+}
+
+function verifyAdminAuth(request, env) {
+  const configuredKey = (env?.ADMIN_KEY || '').trim();
+  if (!configuredKey) {
+    return { ok: false, unconfigured: true };
+  }
+  const authHeader = request.headers.get('authorization') || '';
+  const bearer = authHeader.toLowerCase().startsWith('bearer ')
+    ? authHeader.slice(7).trim()
+    : '';
+  const headerKey = (request.headers.get('x-admin-key') || '').trim();
+  const provided = headerKey || bearer;
+  if (!provided || !timingSafeEqualStr(provided, configuredKey)) {
+    return { ok: false, unconfigured: false };
+  }
+  return { ok: true, unconfigured: false };
+}
+
+async function handleAdminApi(request, reqUrl, env, meta) {
+  const auth = verifyAdminAuth(request, env);
+  if (auth.unconfigured) {
+    return Response.json(
+      { error: 'Set ADMIN_KEY in Cloudflare Worker Environment Variables first.' },
+      { status: 503 }
+    );
+  }
+  if (!auth.ok) {
+    return Response.json({ error: 'Unauthorized' }, { status: 401 });
+  }
+
+  await syncKvBlocklist(env);
+  const path = reqUrl.pathname;
+
+  if (path === '/_admin/whoami' && request.method === 'GET') {
+    return Response.json({
+      ip: meta.ip,
+      asn: meta.asn,
+      asOrg: meta.asOrg,
+      country: meta.country,
+      colo: meta.colo,
+      isVpsLikely: meta.isVpsLikely,
+    });
+  }
+
+  if ((path === '/_admin' || path === '/_admin/ips' || path === '/_admin/stats') && request.method === 'GET') {
+    const onlyVps = reqUrl.searchParams.get('vps') === '1';
+    let list = [...visitorLogs.values()];
+    if (onlyVps) {
+      list = list.filter((v) => v.isVpsLikely);
+    }
+    list.sort((a, b) => {
+      if (b.isVpsLikely !== a.isVpsLikely) return Number(b.isVpsLikely) - Number(a.isVpsLikely);
+      if (b.blockedHits !== a.blockedHits) return b.blockedHits - a.blockedHits;
+      return b.hits - a.hits;
+    });
+
+    return Response.json({
+      you: {
+        ip: meta.ip,
+        asn: meta.asn,
+        asOrg: meta.asOrg,
+        country: meta.country,
+      },
+      kvEnabled: Boolean(env?.BLOCKLIST_KV),
+      whitelistedIps: [...parseCsvSet(env?.WHITELIST_IPS)],
+      blockedIps: [...new Set([...parseCsvSet(env?.BLOCKED_IPS), ...dynamicBlockedIps])],
+      blockedAsns: [
+        ...new Set([
+          ...[...parseCsvSet(env?.BLOCKED_ASNS, (v) => String(Number(v) || ''))].map(Number),
+          ...dynamicBlockedAsns,
+        ]),
+      ],
+      totalTrackedIps: list.length,
+      visitors: list,
+    });
+  }
+
+  if (path === '/_admin/block' && request.method === 'POST') {
+    const body = await request.json().catch(() => null);
+    if (!body || typeof body !== 'object') {
+      return Response.json({ error: 'Invalid JSON body' }, { status: 400 });
+    }
+    const whitelist = parseCsvSet(env?.WHITELIST_IPS);
+    const addedIps = [];
+    const addedAsns = [];
+
+    const ipList = [
+      ...(typeof body.ip === 'string' ? [body.ip] : []),
+      ...(Array.isArray(body.ips) ? body.ips : []),
+    ];
+    for (const rawIp of ipList) {
+      const cleanIp = typeof rawIp === 'string' ? rawIp.trim() : '';
+      if (!cleanIp || whitelist.has(cleanIp)) continue;
+      dynamicBlockedIps.add(cleanIp);
+      addedIps.push(cleanIp);
+    }
+
+    const asnList = [
+      ...(body.asn !== undefined ? [body.asn] : []),
+      ...(Array.isArray(body.asns) ? body.asns : []),
+    ];
+    for (const rawAsn of asnList) {
+      const n = Number(rawAsn);
+      if (Number.isFinite(n) && n > 0) {
+        dynamicBlockedAsns.add(n);
+        addedAsns.push(n);
+      }
+    }
+
+    await saveKvBlocklist(env);
+    return Response.json({
+      ok: true,
+      addedIps,
+      addedAsns,
+      blockedIps: [...dynamicBlockedIps],
+      blockedAsns: [...dynamicBlockedAsns],
+    });
+  }
+
+  if (path === '/_admin/unblock' && request.method === 'POST') {
+    const body = await request.json().catch(() => null);
+    if (!body || typeof body !== 'object') {
+      return Response.json({ error: 'Invalid JSON body' }, { status: 400 });
+    }
+    const ipList = [
+      ...(typeof body.ip === 'string' ? [body.ip] : []),
+      ...(Array.isArray(body.ips) ? body.ips : []),
+    ];
+    for (const rawIp of ipList) {
+      if (typeof rawIp === 'string') dynamicBlockedIps.delete(rawIp.trim());
+    }
+
+    const asnList = [
+      ...(body.asn !== undefined ? [body.asn] : []),
+      ...(Array.isArray(body.asns) ? body.asns : []),
+    ];
+    for (const rawAsn of asnList) {
+      const n = Number(rawAsn);
+      if (Number.isFinite(n) && n > 0) dynamicBlockedAsns.delete(n);
+    }
+
+    await saveKvBlocklist(env);
+    return Response.json({
+      ok: true,
+      blockedIps: [...dynamicBlockedIps],
+      blockedAsns: [...dynamicBlockedAsns],
+    });
+  }
+
+  if (path === '/_admin/clear-logs' && request.method === 'POST') {
+    visitorLogs.clear();
+    return Response.json({ ok: true });
+  }
+
+  return Response.json({ error: 'Not Found' }, { status: 404 });
 }
 
 async function getCryptoCtx(env) {
@@ -207,20 +496,27 @@ function stripPort(host) {
 function isAllowedHost(hostname, env) {
   const clean = stripPort(hostname);
   if (!clean) return false;
+  if (clean === '1embed.lol' || clean === 'www.1embed.lol' || clean.endsWith('.1embed.lol')) {
+    return true;
+  }
+
+  const strictLock =
+    (env?.STRICT_DOMAIN_LOCK || '').trim().toLowerCase() === '1' ||
+    (env?.STRICT_DOMAIN_LOCK || '').trim().toLowerCase() === 'true';
+
   if (
-    clean === '1embed.lol' ||
-    clean === 'www.1embed.lol' ||
-    clean.endsWith('.1embed.lol') ||
-    clean === 'localhost' ||
-    clean === '127.0.0.1' ||
-    clean === '0.0.0.0' ||
-    clean.endsWith('.run.app') ||
-    clean.endsWith('.googleusercontent.com') ||
-    clean.endsWith('.aistudio.google.com') ||
-    clean.endsWith('.google.com')
+    !strictLock &&
+    (clean === 'localhost' ||
+      clean === '127.0.0.1' ||
+      clean === '0.0.0.0' ||
+      clean.endsWith('.run.app') ||
+      clean.endsWith('.googleusercontent.com') ||
+      clean.endsWith('.aistudio.google.com') ||
+      clean.endsWith('.google.com'))
   ) {
     return true;
   }
+
   const extra = (env?.ALLOWED_HOSTS || '').trim();
   if (!extra) return false;
   for (const entry of extra.split(/[\s,]+/)) {
@@ -843,8 +1139,24 @@ function stripOriginHeader(headers) {
 export default {
   async fetch(request, env, execCtx) {
     const reqUrl = new URL(request.url);
+    const meta = getClientMeta(request);
+
+    if (reqUrl.pathname === '/_admin' || reqUrl.pathname.startsWith('/_admin/')) {
+      return handleAdminApi(request, reqUrl, env, meta);
+    }
+
     if (reqUrl.pathname !== '/v' && reqUrl.pathname !== '/') {
       return new Response('Not Found', { status: 404 });
+    }
+
+    await syncKvBlocklist(env);
+    const blockCheck = checkAccessBlocked(meta, env);
+    if (blockCheck.blocked) {
+      recordTraffic(meta, request, 403, blockCheck.reason);
+      return Response.json(
+        { error: 'Forbidden', code: 'IP_BLOCKED' },
+        { status: 403 }
+      );
     }
 
     const lock = verifyOriginLock(request, env);
@@ -858,6 +1170,7 @@ export default {
     }
 
     if (!lock.ok) {
+      recordTraffic(meta, request, 403, 'origin-lock');
       return Response.json(
         { error: 'Forbidden', code: 'FORBIDDEN' },
         { status: 403, headers: corsHeaders(lock.allowedOrigin) }
@@ -872,6 +1185,7 @@ export default {
     const ua = request.headers.get('user-agent') || '';
 
     if (!(await verifyGuardToken(ctx, guardToken, ua))) {
+      recordTraffic(meta, request, 403, 'invalid-guard');
       return Response.json(
         { error: 'Session verification required', code: 'GUARD_REQUIRED' },
         { status: 403, headers: corsHeaders(lock.allowedOrigin) }
@@ -881,6 +1195,7 @@ export default {
     const d = sp.get('d');
     const sig = sp.get('sig');
     if (!d || !sig) {
+      recordTraffic(meta, request, 403, 'missing-params');
       return Response.json(
         { error: 'Forbidden', code: 'FORBIDDEN' },
         { status: 403, headers: corsHeaders(lock.allowedOrigin) }
@@ -891,6 +1206,7 @@ export default {
     let targetUrl = verifiedTargetCache.get(targetCacheKey);
     if (!targetUrl) {
       if (!(await verifySignature(ctx, d, sig))) {
+        recordTraffic(meta, request, 403, 'bad-signature');
         return Response.json(
           { error: 'Forbidden', code: 'FORBIDDEN' },
           { status: 403, headers: corsHeaders(lock.allowedOrigin) }
@@ -898,6 +1214,7 @@ export default {
       }
       targetUrl = await deobfuscateString(ctx, d);
       if (!targetUrl || !isSafeUpstreamUrl(targetUrl)) {
+        recordTraffic(meta, request, 400, 'invalid-target');
         return Response.json(
           { error: 'Invalid target URL' },
           { status: 400, headers: corsHeaders(lock.allowedOrigin) }
@@ -905,6 +1222,8 @@ export default {
       }
       setBounded(verifiedTargetCache, targetCacheKey, targetUrl, 2000);
     }
+
+    recordTraffic(meta, request, 200, 'ok');
 
     const upstreamHeaders = { 'User-Agent': DEFAULT_UA };
     const hParam = sp.get('h');
