@@ -187,6 +187,21 @@ function recordTraffic(meta, request, status, reason = '') {
     lastSeen: nowIso,
   };
 
+  if (meta.isVpsLikely || isBlockedStatus) {
+    console.log(
+      JSON.stringify({
+        ip: meta.ip,
+        asn: meta.asn,
+        asOrg: meta.asOrg || 'Unknown',
+        country: meta.country || '??',
+        status,
+        reason: updated.lastReason,
+        origin,
+        ua,
+      })
+    );
+  }
+
   setBounded(visitorLogs, key, updated, MAX_VISITOR_LOGS);
 }
 
