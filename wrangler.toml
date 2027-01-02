@@ -13,7 +13,8 @@ STREAM_SECRET = "nutflex_eu_master_key_2026_v2"
 STRICT_DOMAIN_LOCK = "true"
 WHITELIST_IPS = "5.181.0.238"
 # ...
-
+[observability]
+enabled = true
 # Update the route to your own domain/subdomain before deploying.
 # Example pattern: "mp4-proxy.yourdomain.com/mp4-proxy*"
 # routes = [
